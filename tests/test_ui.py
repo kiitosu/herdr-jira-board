@@ -386,7 +386,7 @@ async def test_enter_resumes_the_recorded_claude_session(app, monkeypatch):
 
     def fake_launch(issue, cfg, description="", resume_session=""):
         launched.append((issue.key, resume_session))
-        return "w1:p7", "sess-new", True
+        return "w1:p7", "sess-new", True, True
 
     app.claude_sessions = board.update_map(board.CLAUDE_SESSIONS_PATH, {"KAN-1": "sess-old"})
     monkeypatch.setattr(board, "find_session_pane", lambda key: None)

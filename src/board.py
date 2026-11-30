@@ -199,6 +199,12 @@ MESSAGES: dict[str, dict[str, str]] = {
                  "ja": "{key} の Claude セッションを起動しました"},
     "resumed": {"en": "Resumed the Claude session for {key}",
                 "ja": "{key} の Claude セッションを再開しました"},
+    "trust_unanswered": {
+        "en": ("{key}: Claude Code is still asking whether to trust its folder, so "
+               "the prompt was not sent. Answer in the session's tab."),
+        "ja": ("{key}: Claude Code がフォルダを信頼してよいか尋ねたままなので、"
+               "プロンプトを送っていません。セッションのタブで答えてください。"),
+    },
     "no_pane_id": {"en": "Cannot find a pane id in the tab create response: {data}",
                    "ja": "tab create の応答から pane id を特定できません: {data}"},
     "no_tab_id": {"en": "Cannot find tab_id for pane {pane}",
@@ -908,6 +914,12 @@ def herdr(*args: str) -> dict:
         return {}
 
 
+def herdr_text(*args: str) -> str:
+    """Run a herdr command whose output is plain text rather than JSON."""
+    bin_ = os.environ.get("HERDR_BIN_PATH", "herdr")
+    return subprocess.run([bin_, *args], capture_output=True, text=True, check=True).stdout
+
+
 def find_key(obj, key: str):
     """Return the first value found for key anywhere in nested JSON."""
     if isinstance(obj, dict):
@@ -1239,8 +1251,44 @@ def send_prompt(pane_id: str, prompt: str) -> None:
             herdr("agent", "wait", pane_id, "--until", "working", "--timeout", "30000")
 
 
+# Claude Code holds a new session on this question when it does not already
+# trust the directory, which the board hits whenever a project has no entry in
+# `project_dirs` and the session opens in the home directory.
+TRUST_MARKERS = ("I trust this folder", "isn't trusted")
+TRUST_WAIT_SECONDS = 120.0
+
+
+def awaiting_trust(pane_id: str) -> bool:
+    """Whether Claude Code is holding the pane on its folder-trust question.
+
+    herdr reports the agent as idle while the question is up, so the status
+    cannot tell it apart from a prompt that is ready. Submitting there types
+    into the question and the submitting Enter picks its default, "No, exit",
+    which kills the session the board has just started. Read the screen instead.
+    """
+    try:
+        screen = herdr_text("pane", "read", pane_id, "--source", "visible")
+    except (subprocess.CalledProcessError, OSError):
+        return False
+    return any(marker in screen for marker in TRUST_MARKERS)
+
+
+def wait_for_trust(pane_id: str, timeout: float | None = None) -> bool:
+    """Wait for the user to answer the folder-trust question.
+
+    True once the question is gone, False when it is still up at the deadline.
+    """
+    deadline = time.monotonic() + (TRUST_WAIT_SECONDS if timeout is None else timeout)
+    while True:
+        if not awaiting_trust(pane_id):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(1.0)
+
+
 def launch_claude(issue: Issue, cfg: Config, description: str = "",
-                  resume_session: str = "") -> tuple[str, str, bool]:
+                  resume_session: str = "") -> tuple[str, str, bool, bool]:
     """Create a tab for the issue and launch Claude.
 
     With resume_session the recorded Claude session is resumed, so the same
@@ -1248,7 +1296,7 @@ def launch_claude(issue: Issue, cfg: Config, description: str = "",
     session Claude no longer knows starts fresh. A resumed session already has
     its context on screen, so nothing is sent to it.
 
-    Returns (pane_id, Claude session id, resumed).
+    Returns (pane_id, Claude session id, resumed, prompt sent).
     """
     project = issue.key.split("-")[0]
     cwd = os.path.expanduser(cfg.project_dirs.get(project, "~"))
@@ -1273,8 +1321,19 @@ def launch_claude(issue: Issue, cfg: Config, description: str = "",
         # Claude may not accept input immediately after start; wait until it is
         # idle (prompt ready), then send and confirm the working transition.
         herdr("agent", "wait", str(pane_id), "--until", "idle", "--timeout", "60000")
+        sent = resumed
         if not resumed:
-            send_prompt(str(pane_id), initial_prompt(issue, cfg, description))
+            if awaiting_trust(str(pane_id)):
+                # Only the user can answer, so show them the question, and keep
+                # the tab whichever way they answer — closing it as an empty tab
+                # would take the session with it.
+                if tab_id := find_key(tab, "tab_id"):
+                    herdr("tab", "focus", str(tab_id))
+                sent = wait_for_trust(str(pane_id))
+            else:
+                sent = True
+            if sent:
+                send_prompt(str(pane_id), initial_prompt(issue, cfg, description))
     except subprocess.CalledProcessError as e:
         # Don't leave the empty tab behind on failure
         tab_id = find_key(tab, "tab_id")
@@ -1286,7 +1345,7 @@ def launch_claude(issue: Issue, cfg: Config, description: str = "",
         detail = (e.stderr or e.stdout or "").strip()[:200]
         raise RuntimeError(t("herdr_failed", command=" ".join(e.cmd[1:3]), detail=detail)) from e
     session = str((find_key(started, "agent_session") or {}).get("value") or "")
-    return str(pane_id), session, resumed
+    return str(pane_id), session, resumed, sent
 
 
 BROWSER_OPENERS = ("wslview", "xdg-open", "open")
@@ -2369,7 +2428,7 @@ class BoardApp(App):
         except Exception:  # noqa: BLE001
             description = ""
         try:
-            pane, session, resumed = launch_claude(
+            pane, session, resumed, sent = launch_claude(
                 issue, self.cfg, description, self.claude_sessions.get(issue.key, ""))
         except Exception as e:  # noqa: BLE001
             self.call_from_thread(self.notify, t("launch_failed", error=e), severity="error")
@@ -2379,8 +2438,12 @@ class BoardApp(App):
         self.sessions = update_map(SESSIONS_PATH, {issue.key: pane})
         if session:
             self.record_claude_session(issue.key, session)
-        self.call_from_thread(
-            self.notify, t("resumed" if resumed else "launched", key=issue.key))
+        if sent:
+            self.call_from_thread(
+                self.notify, t("resumed" if resumed else "launched", key=issue.key))
+        else:
+            self.call_from_thread(
+                self.notify, t("trust_unanswered", key=issue.key), severity="warning")
         self.update_badges()
 
     def record_claude_session(self, key: str, session_id: str) -> None:
