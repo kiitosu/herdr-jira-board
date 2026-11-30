@@ -41,7 +41,7 @@ class FakeHerdr:
 def test_launch_claude_starts_fresh_and_returns_the_session(monkeypatch):
     fake = FakeHerdr()
     monkeypatch.setattr(board.subprocess, "run", fake)
-    assert board.launch_claude(ISSUE, CFG, "desc") == ("w1:p7", "sess-new", False)
+    assert board.launch_claude(ISSUE, CFG, "desc") == ("w1:p7", "sess-new", False, True)
     assert "--resume" not in fake.agent_starts()[0]
     assert fake.prompts() == [board.initial_prompt(ISSUE, CFG, "desc")]
 
@@ -50,7 +50,7 @@ def test_launch_claude_resumes_the_recorded_session(monkeypatch):
     fake = FakeHerdr()
     monkeypatch.setattr(board.subprocess, "run", fake)
     assert board.launch_claude(ISSUE, CFG, "desc",
-                               resume_session="sess-old") == ("w1:p7", "sess-new", True)
+                               resume_session="sess-old") == ("w1:p7", "sess-new", True, True)
     assert fake.agent_starts()[0][-3:] == ["--", "--resume", "sess-old"]
     # The resumed conversation is already on screen: nothing is sent to it.
     assert fake.prompts() == []
@@ -60,7 +60,7 @@ def test_launch_claude_starts_fresh_when_the_resume_fails(monkeypatch):
     fake = FakeHerdr(resume_fails=True)
     monkeypatch.setattr(board.subprocess, "run", fake)
     assert board.launch_claude(ISSUE, CFG, "desc",
-                               resume_session="sess-old") == ("w1:p7", "sess-new", False)
+                               resume_session="sess-old") == ("w1:p7", "sess-new", False, True)
     starts = fake.agent_starts()
     assert "--resume" in starts[0]
     assert "--resume" not in starts[1]
