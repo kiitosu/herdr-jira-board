@@ -22,7 +22,8 @@ TRUST_SCREEN = (
     " ❯ No, exit\n"
     "   Yes, I trust this folder\n"
 )
-READY_SCREEN = " ❯ \n  forcia@host:~$\n"
+# A pane with no question up: Claude's empty prompt over a plain shell line.
+READY_SCREEN = " ❯ \n  user@example:~$\n"
 
 
 class FakeHerdr:
@@ -79,8 +80,9 @@ def test_launch_sends_the_prompt_once_the_question_is_answered(monkeypatch):
     monkeypatch.setattr(board.time, "sleep", lambda _s: None)
     pane, session, resumed, sent = board.launch_claude(ISSUE, CFG, "desc")
     assert (pane, session, resumed, sent) == ("w1:p7", "sess-new", False, True)
-    # The user has to answer in the tab, so the board shows it to them.
-    assert ["tab", "focus"] in fake.commands()
+    # The user has to answer in the tab, and the tab took focus as it was made.
+    created = next(c for c in fake.calls if c[:2] == ["tab", "create"])
+    assert "--no-focus" not in created
     assert fake.prompts() == [board.initial_prompt(ISSUE, CFG, "desc")]
     assert ["tab", "close"] not in fake.commands()
 

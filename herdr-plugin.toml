@@ -19,6 +19,12 @@ command = ["bash", "-c", "exec herdr plugin pane open --plugin jira-board --entr
 contexts = ["workspace"]
 
 [[actions]]
+id = "open-review-board"
+title = "Open review board"
+command = ["bash", "-c", "exec herdr plugin pane open --plugin jira-board --entrypoint review"]
+contexts = ["workspace"]
+
+[[actions]]
 id = "open-issue"
 title = "Open the tab's Jira issue"
 command = ["bash", "-c", "exec \"$HERDR_PLUGIN_ROOT/bin/jira-board\" --open-tab-issue"]
@@ -40,4 +46,12 @@ contexts = ["tab"]
 id = "board"
 title = "Jira Board"
 command = ["bash", "-c", "exec \"$HERDR_PLUGIN_ROOT/bin/jira-board\""]
+placement = "tab"
+
+# The review board. Needs a [gitlab] section in config.toml; without one it
+# says so and exits rather than opening empty.
+[[panes]]
+id = "review"
+title = "Review Board"
+command = ["bash", "-c", "exec \"$HERDR_PLUGIN_ROOT/bin/review-board\""]
 placement = "tab"

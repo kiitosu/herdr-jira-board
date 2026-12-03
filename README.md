@@ -8,6 +8,15 @@ session for any card — with live session status badges on the board.
 
 ![demo](demo/demo.gif)
 
+The board top left, its companion session top right, the review board
+across the bottom — one herdr tab. The companion is a Claude session that
+reads the board and the sessions it started, so you can ask how an issue is
+going without opening each one. The review board lists the merge requests you
+wrote and the ones you commented on, opens them into their unresolved threads,
+and hands a thread to the session that already has the work.
+
+![the board, the companion session and the review board](demo/screen.png)
+
 ## Features
 
 - Issues fetched by JQL, shown in three status-category columns
@@ -171,6 +180,7 @@ and when the board itself is closed.
 | `t` | Change the card's status (picker with every transition, same-column ones included) |
 | `l` | Edit the card's phase labels (space ticks, enter applies) |
 | `c` | Open the companion session beside the board, or jump to it |
+| `v` | Swap the pane beside the board between the companion and the [review board](#review-board) |
 | `p` | Turn the session preview off / on |
 | `h` | Reveal the label-hidden cards (dimmed) / hide them again |
 | `L` | Take the issues' own Jira labels off the cards, and put them all back |
@@ -336,6 +346,73 @@ Cards without a session, and sessions with no reply yet, show no preview.
 
 `p` turns the preview off, leaving the board to its columns alone, and on
 again. Set `preview = false` in the config to have it start off.
+
+## Review board
+
+A second board, in its own tab: the merge requests you wrote and the ones you
+commented on, and what the session for each has made of their open threads.
+
+```
+herdr plugin pane open --plugin jira-board --entrypoint review
+```
+
+It needs a `[gitlab]` section in the config (host, projects and your numeric
+user id) and `GITLAB_TOKEN` in the environment; without them it says so and
+exits rather than opening empty. The token is never read from the config file.
+
+```toml
+[gitlab]
+host = "gitlab.example.com"
+projects = ["my-group/my-app"]
+author_id = 0
+
+[gitlab.dirs]
+"my-group/my-app" = "~/repos/my-app"
+```
+
+`[gitlab.dirs]` says where each project is checked out. Only a throwaway
+session uses it; a session opened for an issue takes its directory from
+`project_dirs`, like every other session.
+
+Each row is one open merge request: its number, the issue key its branch names,
+whose turn it is, how many comments it has, the thumbs up it carries, and the
+state of the session it would be discussed in. A dependency bot's merge requests, and
+its automatic notices inside a discussion, are left out — neither is a review.
+
+Whose turn it is comes from who wrote last in each thread: a thread nobody has
+answered since someone else wrote is yours (`● yours`), one you answered last
+is theirs (`◐ theirs`), and a merge request with no thread left open is
+settled (`○ settled`). One thread waiting on you makes the whole row yours.
+
+On someone else's merge request only the threads you wrote in are counted. A
+discussion between two other people is not waiting on you whoever wrote last,
+and one whose points you have all answered reads as settled — your part of
+that review is done, whatever is left between them.
+
+The `👍` column is read, never given: a merge request shows its own thumbs up,
+a thread the ones its comments carry. GitLab serves award emoji per comment
+and nowhere else, so the board asks once per comment of the threads it shows —
+the unresolved ones only.
+
+- `space` opens a merge request: its unresolved threads, each a row of its own,
+  closed. `space` on one of those opens the comment itself and what Claude
+  wrote about it
+- `Enter` sends to the session: one thread from its own row, all of them from
+  the merge request's line. On your own merge request Claude is asked for a
+  summary, the points and a draft answer; on someone else's, for what became
+  of the points *you* raised and which still want a reply. It writes one file
+  per thread, `<state dir>/reviews/<project>-<number>-<thread>.md`, which the
+  board picks up on its own — nothing is posted to GitLab, because the
+  replies are yours to send
+- Which session depends on the branch. When it names an issue, that issue's
+  session is used, and started if it is not running. When it names none — or
+  the merge request is someone else's — a throwaway session is started in a tab
+  called `mr-!<number>`, recorded separately from the issue sessions
+- `x` closes throwaway sessions whose merge request has nothing open left
+- `o` opens the merge request in a browser, `r` fetches again
+
+The board itself calls no model: it collects, shows, and hands over. Claude
+reads and writes; you decide and post.
 
 ## Reading the board from Claude
 
