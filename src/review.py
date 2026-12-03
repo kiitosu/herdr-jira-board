@@ -30,7 +30,7 @@ from rich.cells import cell_len
 from rich.markdown import Markdown
 from rich.console import RenderableType
 from rich.text import Text
-from textual import work
+from textual import events, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical, VerticalScroll
@@ -88,9 +88,13 @@ def is_bot(author: dict) -> bool:
     return any(part in name for part in BOT_NAMES)
 
 
-@dataclass(frozen=True)
+@dataclass
 class Thread:
-    """One unresolved discussion on a merge request."""
+    """One unresolved discussion on a merge request.
+
+    A row of its own on the board, under its merge request: it is read, sent
+    and answered on its own, so it keeps its own open state and reading.
+    """
 
     id: str
     author: str
@@ -102,6 +106,9 @@ class Thread:
     # from who wrote last, which is the one rule that holds on your own merge
     # requests and on other people's alike.
     waiting_on_me: bool = False
+    expanded: bool = False
+    asked_at: str = ""  # when the board last sent it; "" = never this run
+    review: str = ""  # what the session wrote about this thread
 
     def where(self) -> str:
         if not self.path:
@@ -132,9 +139,6 @@ class MergeRequest:
     def issue_key(self) -> str:
         return issue_key_of(self.branch)
 
-    @property
-    def review_path(self) -> Path:
-        return REVIEWS_DIR / f"{self.key}.md"
 
 
 @dataclass
@@ -146,10 +150,9 @@ class Row:
     status: str = ""  # that session's agent status
     temporary: bool = False  # whether that session is a throwaway for this MR
     expanded: bool = False
-    asked_at: str = ""  # when the board last sent; "" = never this run
-    review: str = field(default="")  # what the session wrote back
     # Read with the list, not when the row is opened: the badge is only
     # honest if it knows which discussions are really waiting on an answer.
+    # Each one is a row under this one, with its own state.
     threads: list[Thread] = field(default_factory=list)
 
 
@@ -284,44 +287,59 @@ def gitlab_token() -> str:
     return os.environ.get("GITLAB_TOKEN", "").strip()
 
 
-def read_review(mr: MergeRequest) -> str:
-    """What the session wrote for this merge request ("" when it wrote nothing)."""
+def review_path(mr: MergeRequest, thread: Thread) -> Path:
+    """Where the session writes its reading of one thread.
+
+    One file per thread rather than per merge request: the threads are read,
+    sent and answered one at a time, and a single file would be rewritten
+    whole every time one of them moved.
+    """
+    return REVIEWS_DIR / f"{mr.key}-{thread.id}.md"
+
+
+def read_review(mr: MergeRequest, thread: Thread) -> str:
+    """What the session wrote about one thread ("" when it wrote nothing)."""
     try:
-        return mr.review_path.read_text().strip()
+        return review_path(mr, thread).read_text().strip()
     except OSError:
         return ""
 
 
 def prompt_for(mr: MergeRequest, threads: list[Thread]) -> str:
-    """What the board sends to a session about one merge request.
+    """What the board sends to a session about one merge request's threads.
 
     Two shapes, because the two lists are read for different reasons. On your
     own merge request the open threads are work waiting on you, so the session
     drafts answers. On someone else's they are your review, so the session
     reports which of your points were taken and which still want a reply.
+
+    One file per thread, named in the quote of that thread: the board shows
+    each reading under the thread it belongs to, and a thread answered later
+    must not rewrite what was already written about the others.
     """
     quoted = "\n\n".join(
         "\n".join(
             [
                 f"スレッド {th.id} / {th.author}" + (f" ({th.where()})" if th.where() else ""),
                 *[f"  > {line}" for line in th.body.splitlines()[:12]],
+                f"  書き込み先: {review_path(mr, th)}",
             ]
         )
         for th in threads
     )
-    target = mr.review_path
+    many = "スレッドごとに、" if len(threads) > 1 else ""
     if mr.mine:
         head = [
             f"MR !{mr.iid} に未解決のコメントが {len(threads)} 件あります。",
-            "内容を読み、コードを確認したうえで、要約・ポイント・回答案を",
-            f"{target} に書いてください。",
+            f"{many}内容を読み、コードを確認したうえで、要約・ポイント・回答案を",
+            "そのスレッドの「書き込み先」に書いてください。",
             "MR への投稿はしないでください。",
         ]
     else:
         head = [
             f"{mr.author} さんの MR !{mr.iid} に、未解決のコメントが {len(threads)} 件あります。",
-            "自分が出した指摘に相手がどう答えたかを読み、各指摘が片付いたかどうかを判定して、",
-            f"要約と残っている論点を {target} に書いてください。",
+            f"{many}自分が出した指摘に相手がどう答えたかを読み、片付いたかどうかを判定して、",
+            "要約と残っている論点をそのスレッドの「書き込み先」に書いてください。",
             "返事待ちのものには、こちらの回答案を付けてください。",
             f"差分が要るときは glab mr diff {mr.iid} -R {mr.project} を使ってください。",
             "MR への投稿はしないでください。",
@@ -363,30 +381,23 @@ def column_header() -> Text:
     return text
 
 
-class RowView(Vertical, can_focus=True):
-    """One merge request: a line that stays put, and a reading that scrolls."""
+class Line(Vertical, can_focus=True):
+    """A row that opens: one line that stays put, and a body under it.
 
-    # A row holds a scrollable body, and Textual's default focus order would
-    # walk into it: `down` would go from the row to its own reading instead of
-    # to the next merge request. Rows are the only thing worth landing on, so
-    # the two keys move between them directly.
+    Both the merge requests and their threads are these, so `down` and `up`
+    walk a single list of them. Textual's own focus order would step into a
+    row's body instead; these two keys hand the move back to the board.
+    """
+
     BINDINGS = [
         Binding("down", "app.focus_next_row", "", show=False),
         Binding("up", "app.focus_previous_row", "", show=False),
     ]
 
-    def __init__(self, row: Row):
-        super().__init__()
-        self.row = row
+    def __init__(self, *, classes: str = ""):
+        super().__init__(classes=classes)
         self.head = Static(classes="head")
-        self.body_text = Static(classes="body-text")
-        # Claude writes Markdown, so it is rendered as Markdown. Its own widget
-        # because the threads above it are plain lines, not a document.
-        self.body_review = Static(classes="body-review")
-        # An open reading is shown whole. Capping it put a second scrollbar
-        # inside the row, and reading through a 14-row window was worse than
-        # a long row: the board itself scrolls, so let it.
-        self.body_box = Vertical(self.body_text, self.body_review, classes="body")
+        self.body_box = Vertical(classes="body")
 
     def compose(self) -> ComposeResult:
         yield self.head
@@ -400,12 +411,125 @@ class RowView(Vertical, can_focus=True):
         if self.app.focused is None:
             self.focus()
 
+    @property
+    def key(self) -> str:
+        raise NotImplementedError
+
+    @property
+    def is_open(self) -> bool:
+        raise NotImplementedError
+
+    def toggle(self) -> None:
+        raise NotImplementedError
+
+    def refresh_row(self) -> None:
+        raise NotImplementedError
+
+
+class ThreadView(Line):
+    """One unresolved discussion, under the merge request it belongs to."""
+
+    def __init__(self, mr: MergeRequest, thread: Thread):
+        super().__init__(classes="thread")
+        self.mr = mr
+        self.thread = thread
+        # Claude writes Markdown, so it is rendered as Markdown. Its own widget
+        # because the quoted comment above it is plain lines, not a document.
+        self.body_text = Static(classes="body-text")
+        self.body_review = Static(classes="body-review")
+
+    def compose(self) -> ComposeResult:
+        yield self.head
+        self.body_box = Vertical(self.body_text, self.body_review, classes="body")
+        yield self.body_box
+
+    @property
+    def key(self) -> str:
+        return f"{self.mr.key}-{self.thread.id}"
+
+    @property
+    def is_open(self) -> bool:
+        return self.thread.expanded
+
+    def toggle(self) -> None:
+        self.thread.expanded = not self.thread.expanded
+        if self.thread.expanded:
+            self.thread.review = read_review(self.mr, self.thread)
+        self.refresh_row()
+
+    def refresh_row(self) -> None:
+        self.head.update(self.render_head())
+        self.set_class(self.thread.expanded, "open")
+        if self.thread.expanded:
+            self.body_text.update(self.quoted())
+            self.body_review.update(self.reading())
+
+    def render_head(self) -> Text:
+        th = self.thread
+        text = Text()
+        text.append("▾ " if th.expanded else "▸ ")
+        text.append(pad(th.id, 8), style="bold")
+        text.append(pad(t("state_yours") if th.waiting_on_me else t("state_theirs"),
+                        COLUMNS["state"]),
+                    style="yellow" if th.waiting_on_me else "cyan")
+        text.append(pad(th.author, 16), style="cyan" if th.mine else "yellow")
+        if where := th.where():
+            text.append(f"{where}  ", style="dim")
+        first = th.body.splitlines()[0] if th.body.splitlines() else ""
+        text.append(first[:120])
+        return text
+
+    def quoted(self) -> Text:
+        """The comment itself, as it was written."""
+        return Text(self.thread.body, style="dim")
+
+    def reading(self) -> RenderableType:
+        """What Claude wrote about this thread, or why there is nothing."""
+        th = self.thread
+        if th.review:
+            return Markdown(th.review)
+        if th.asked_at:
+            return Text(t("review_pending", at=th.asked_at), style="green")
+        return Text(t("review_absent"), style="dim")
+
+
+class RowView(Line):
+    """One merge request: its line, and its open threads as rows under it."""
+
+    def __init__(self, row: Row):
+        super().__init__()
+        self.row = row
+        self.thread_views = [ThreadView(row.mr, th) for th in row.threads]
+
+    def compose(self) -> ComposeResult:
+        yield self.head
+        # A merge request with nothing open still opens, and says why: a row
+        # that answers a key with an empty box looks broken.
+        inside = self.thread_views or [Static(Text(t("review_settled"), style="dim"))]
+        self.body_box = Vertical(*inside, classes="body")
+        yield self.body_box
+
+    @property
+    def key(self) -> str:
+        return self.row.mr.key
+
+    @property
+    def is_open(self) -> bool:
+        return self.row.expanded
+
+    def toggle(self) -> None:
+        self.row.expanded = not self.row.expanded
+        self.refresh_row()
+
     def refresh_row(self) -> None:
         self.head.update(self.render_head())
         self.set_class(self.row.expanded, "open")
-        if self.row.expanded:
-            self.body_text.update(self.body())
-            self.body_review.update(self.reading())
+        for view in self.thread_views:
+            # A merge request closed takes its threads with it; reopening it
+            # shows the list again, not whatever was left open inside.
+            if not self.row.expanded:
+                view.thread.expanded = False
+            view.refresh_row()
 
     def render_head(self) -> Text:
         row, mr = self.row, self.row.mr
@@ -443,28 +567,6 @@ class RowView(Vertical, can_focus=True):
             return "dim"
         return "green" if self.row.status == "working" else "dim"
 
-    def body(self) -> Text:
-        """The open threads, one line of who and where plus one of what."""
-        text = Text()
-        for th in self.row.threads:
-            where = f" ({th.where()})" if th.where() else ""
-            text.append(f"{'→' if th.mine else '•'} {th.author}{where}\n",
-                        style="cyan" if th.mine else "yellow")
-            first = th.body.splitlines()[0] if th.body.splitlines() else ""
-            text.append(f"  {first[:100]}\n", style="dim")
-        return text
-
-    def reading(self) -> RenderableType:
-        """What Claude wrote about this merge request, or why there is nothing."""
-        row = self.row
-        if row.review:
-            return Markdown(row.review)
-        if row.asked_at:
-            return Text(t("review_pending", at=row.asked_at), style="green")
-        if row.mr.resolved:
-            # Nothing to ask about, so don't point at `enter`.
-            return Text(t("review_settled"), style="dim")
-        return Text(t("review_absent"), style="dim")
 
 
 class ReviewApp(App):
@@ -477,18 +579,23 @@ class ReviewApp(App):
     ENABLE_COMMAND_PALETTE = False
     CSS = f"""
     #rows {{ height: 1fr; padding: 0 1; }}
-    RowView {{ height: auto; padding: 0 1; }}
-    RowView:focus .head {{ background: $accent 20%; }}
-    RowView .head {{ height: auto; }}
+    Line {{ height: auto; padding: 0 1; }}
+    /* `>` throughout: a thread's own head and body are inside its merge
+       request's body, so a descendant selector would open every thread the
+       moment the merge request opened, and light up every thread's line when
+       the merge request took the cursor. */
+    Line:focus > .head {{ background: $accent 20%; }}
+    Line > .head {{ height: auto; }}
     /* Folded away entirely, so a closed row is one line tall; open, it is as
-       tall as Claude wrote. The board scrolls, the row does not. */
-    RowView .body {{ display: none; }}
-    RowView.open .body {{
+       tall as what it holds. The board scrolls, the row does not. */
+    Line > .body {{ display: none; }}
+    Line.open > .body {{
         display: block; height: auto;
         padding: 0 0 1 4; border-left: outer $surface-lighten-2;
     }}
-    RowView .body-text {{ height: auto; }}
-    RowView .body-review {{ height: auto; margin: 1 0 0 0; }}
+    Line .body-text {{ height: auto; }}
+    Line .body-review {{ height: auto; margin: 1 0 0 0; }}
+    ThreadView {{ padding: 0; }}
     .section {{ color: $accent; margin: 1 0 0 0; }}
     .columns {{ color: $text-muted; }}
     """
@@ -514,6 +621,7 @@ class ReviewApp(App):
         self.gitlab = GitLab(cfg.gitlab, token)
         self.rows: list[Row] = []
         self.asking: set[str] = set()  # merge requests a worker is busy with
+        self.cursor = ""  # the merge request the keys act on
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -582,7 +690,8 @@ class ReviewApp(App):
             # keeping it would make `enter` send into a closed pane.
             row.pane = pane if pane in statuses else ""
             row.status = statuses.get(row.pane, "")
-            row.review = read_review(row.mr)
+            for thread in row.threads:
+                thread.review = read_review(row.mr, thread)
 
     def populate(self) -> None:
         """Rebuild the rows, and put the cursor back where the user left it.
@@ -592,7 +701,7 @@ class ReviewApp(App):
         and every key that belongs to a row — space, enter, the arrows — has
         nowhere to go.
         """
-        was_on = self.current.row.mr.key if self.current else ""
+        was_on = self.cursor
         container = self.query_one("#rows", VerticalScroll)
         container.remove_children()
         for mine, title in ((True, t("section_mine")), (False, t("section_commented"))):
@@ -606,40 +715,71 @@ class ReviewApp(App):
         self.call_after_refresh(self.restore_focus, was_on)
 
     def restore_focus(self, key: str) -> None:
-        """Focus the merge request named by `key`, or the first row."""
-        views = list(self.query(RowView))
-        if not views:
+        """Focus the row named by `key`, or the first one."""
+        lines = self.navigable()
+        if not lines:
             return
-        for view in views:
-            if view.row.mr.key == key:
-                view.focus()
-                return
-        views[0].focus()
+        next((line for line in lines if line.key == key), lines[0]).focus()
+
+    def navigable(self) -> list[Line]:
+        """The rows the cursor can land on, in the order they are on screen.
+
+        A merge request, then its threads when it is open. A thread of a closed
+        merge request is not on screen, so the arrows must step over it.
+        """
+        lines: list[Line] = []
+        for view in self.query(RowView):
+            lines.append(view)
+            if view.row.expanded:
+                lines += view.thread_views
+        return lines
 
     def poll_reviews(self) -> None:
+        """Pick up what the sessions wrote, for the threads that are on screen."""
         for view in self.query(RowView):
             if not view.row.expanded:
                 continue
-            latest = read_review(view.row.mr)
-            if latest != view.row.review:
-                view.row.review = latest
-                view.refresh_row()
+            for thread_view in view.thread_views:
+                thread = thread_view.thread
+                latest = read_review(view.row.mr, thread)
+                if latest != thread.review:
+                    thread.review = latest
+                    thread_view.refresh_row()
 
     # ---- actions ----
 
     @property
-    def current(self) -> RowView | None:
+    def current(self) -> Line | None:
+        """The row the keys act on — a merge request, or one of its threads.
+
+        Not simply `self.focused`. When another pane takes the terminal's
+        focus, Textual blurs the app and lets go of the focused widget, and it
+        does not always come back — the board would then answer no key at all.
+        The cursor is the board's own state, so it is remembered and put back.
+        """
         focused = self.focused
-        return focused if isinstance(focused, RowView) else None
+        if isinstance(focused, Line):
+            return focused
+        lines = self.navigable()
+        if not lines:
+            return None
+        line = next((x for x in lines if x.key == self.cursor), lines[0])
+        line.focus()
+        return line
+
+    @property
+    def current_row(self) -> RowView | None:
+        """The merge request the cursor is in, whether on it or on a thread."""
+        line = self.current
+        if isinstance(line, RowView):
+            return line
+        if isinstance(line, ThreadView):
+            return next((v for v in self.query(RowView) if v.row.mr.key == line.mr.key), None)
+        return None
 
     def action_toggle(self) -> None:
-        view = self.current
-        if view is None:
-            return
-        view.row.expanded = not view.row.expanded
-        if view.row.expanded:
-            view.row.review = read_review(view.row.mr)
-        view.refresh_row()
+        if line := self.current:
+            line.toggle()
 
     def threads_of(self, row: Row) -> list[Thread]:
         try:
@@ -659,27 +799,35 @@ class ReviewApp(App):
         self.step_row(-1)
 
     def step_row(self, delta: int) -> None:
-        """Move the cursor to the next or previous merge request, and stop."""
-        views = list(self.query(RowView))
-        if not views:
+        """Move the cursor to the next or previous row on screen, and stop."""
+        lines = self.navigable()
+        if not lines:
             return
         current = self.current
-        index = views.index(current) + delta if current in views else 0
-        views[max(0, min(index, len(views) - 1))].focus()
+        index = lines.index(current) + delta if current in lines else 0
+        lines[max(0, min(index, len(lines) - 1))].focus()
 
     def say(self, message: str, severity: str = "information") -> None:
         """Notify from a worker thread: reading the board, or asking about one."""
         self.call_from_thread(self.notify, message, severity=severity)
 
+    def on_descendant_focus(self, event: events.DescendantFocus) -> None:
+        """Remember where the cursor is, however it got there."""
+        if isinstance(event.widget, Line):
+            self.cursor = event.widget.key
+
     def action_open_browser(self) -> None:
-        if view := self.current:
+        """Open the merge request, from its own row or from one of its threads."""
+        if view := self.current_row:
             open_url(view.row.mr.url)
 
     def action_refresh(self) -> None:
         self.load()
 
     def action_ask(self) -> None:
-        view = self.current
+        """Send to the session: one thread from its row, all of them from the top."""
+        line = self.current
+        view = self.current_row
         if view is None or view.row.mr.resolved:
             return
         if view.row.status == "working":
@@ -691,28 +839,36 @@ class ReviewApp(App):
         if view.row.mr.key in self.asking:
             return
         self.asking.add(view.row.mr.key)
-        self.ask(view)
+        one = line.thread if isinstance(line, ThreadView) else None
+        self.ask(view, one)
 
     @work(thread=True)
-    def ask(self, view: RowView) -> None:
-        """Send one merge request's threads to its session, off the UI thread.
+    def ask(self, view: RowView, one: Thread | None = None) -> None:
+        """Send a merge request's threads to its session, off the UI thread.
 
         Everything here talks to GitLab or herdr, and herdr waits on Claude:
         run on the UI thread it freezes the board for as long as the session
         takes to come up.
         """
         try:
-            self._ask(view)
+            self._ask(view, one)
         finally:
             self.asking.discard(view.row.mr.key)
 
-    def _ask(self, view: RowView) -> None:
+    def _ask(self, view: RowView, one: Thread | None) -> None:
         row = view.row
-        threads = self.threads_of(row)
+        # One thread is sent as it is read on screen; the whole merge request
+        # is fetched again first, so a row left open for an hour does not send
+        # a reading of comments that have since been answered.
+        if one is not None:
+            threads = [one]
+        else:
+            threads = self.threads_of(row)
+            if threads:
+                row.threads = threads
         if not threads:
             self.say(t("no_open_threads", iid=row.mr.iid))
             return
-        row.threads = threads
         REVIEWS_DIR.mkdir(parents=True, exist_ok=True)
         prompt = prompt_for(row.mr, threads)
         # A session that is already there is sent to; one that is not is
@@ -731,7 +887,10 @@ class ReviewApp(App):
             self.say(t("send_failed", detail=(e.stderr or "").strip()[:120]),
                      severity="error")
             return
-        row.asked_at = datetime.now(timezone.utc).astimezone().strftime("%H:%M")
+        at = datetime.now(timezone.utc).astimezone().strftime("%H:%M")
+        for thread in threads:
+            thread.asked_at = at
+            thread.expanded = True
         row.expanded = True
         self.call_from_thread(view.refresh_row)
         self.say(t("asked", iid=row.mr.iid))

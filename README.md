@@ -375,14 +375,16 @@ answered since someone else wrote is yours (`● yours`), one you answered last
 is theirs (`◐ theirs`), and a merge request with no thread left open is
 settled (`○ settled`). One thread waiting on you makes the whole row yours.
 
-- `space` opens a row: its unresolved threads, and whatever Claude has written
-  about them
-- `Enter` sends those threads to a session. On your own merge request it asks
-  for a summary, the points, and a draft answer to each; on someone else's it
-  asks what became of the points *you* raised and which still want a reply.
-  Claude writes its reading to
-  `<state dir>/reviews/<project>-<number>.md`, which the board picks up on its
-  own — nothing is posted to GitLab, because the replies are yours to send
+- `space` opens a merge request: its unresolved threads, each a row of its own,
+  closed. `space` on one of those opens the comment itself and what Claude
+  wrote about it
+- `Enter` sends to the session: one thread from its own row, all of them from
+  the merge request's line. On your own merge request Claude is asked for a
+  summary, the points and a draft answer; on someone else's, for what became
+  of the points *you* raised and which still want a reply. It writes one file
+  per thread, `<state dir>/reviews/<project>-<number>-<thread>.md`, which the
+  board picks up on its own — nothing is posted to GitLab, because the
+  replies are yours to send
 - Which session depends on the branch. When it names an issue, that issue's
   session is used, and started if it is not running. When it names none — or
   the merge request is someone else's — a throwaway session is started in a tab

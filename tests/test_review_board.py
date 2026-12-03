@@ -248,7 +248,7 @@ def test_the_prompt_carries_the_threads_and_where_to_write():
     assert "スレッド 9f3c1a / sato_k (src/tax.ts:48)" in text
     assert "  > rounding is up here" in text
     assert "スレッド 2b7e04 / tanaka_y\n" in text  # no location, no parentheses
-    assert str(mr().review_path) in text
+    assert str(review.review_path(mr(), THREADS[0])) in text
     assert mr().url in text
 
 
@@ -318,10 +318,14 @@ def test_a_branch_without_an_issue_key_has_no_session_until_one_is_made(monkeypa
 def test_the_review_a_session_wrote_is_picked_up(monkeypatch, tmp_path):
     app = app_with(monkeypatch, statuses={})
     review.REVIEWS_DIR.mkdir(parents=True)
-    (review.REVIEWS_DIR / "my-group-my-app-412.md").write_text("## 要約\n2 点あります。\n")
-    app.rows = [review.Row(mr())]
+    # One file per thread, so the board can show each reading under its thread.
+    (review.REVIEWS_DIR / "my-group-my-app-412-9f3c1a.md").write_text(
+        "## 要約\n2 点あります。\n")
+    row = review.Row(mr())
+    row.threads = [review.Thread(id="9f3c1a", author="sato_k", body="rounding")]
+    app.rows = [row]
     app.annotate()
-    assert "2 点あります。" in app.rows[0].review
+    assert "2 点あります。" in row.threads[0].review
 
 
 def test_a_throwaway_session_opens_in_the_checkout_named_for_its_project(monkeypatch):
@@ -435,7 +439,8 @@ async def test_a_settled_merge_request_opens_and_says_it_is_settled(ui):
         await pilot.press("space")
         await pilot.pause()
         assert view.row.expanded is True
-        assert board.MESSAGES["review_settled"]["ja"] in view.reading().plain
+        # Nothing to list inside it, so the row says so instead of opening empty.
+        assert view.thread_views == []
 
 
 @pytest.mark.asyncio
@@ -595,11 +600,125 @@ def test_claudes_reading_is_rendered_as_markdown():
     """Claude writes Markdown; shown as plain text it reads as noise."""
     from rich.markdown import Markdown
 
-    row = review.Row(mr())
-    row.review = "# heading\n\n- a point"
-    assert isinstance(review.RowView(row).reading(), Markdown)
+    thread = review.Thread(id="a1", author="sato_k", body="b", review="# heading\n\n- a point")
+    assert isinstance(review.ThreadView(mr(), thread).reading(), Markdown)
 
 
-def test_a_row_with_no_reading_says_why_in_plain_text():
-    row = review.Row(mr(resolved=False))
-    assert board.MESSAGES["review_absent"]["ja"] in review.RowView(row).reading().plain
+def test_a_thread_with_no_reading_says_why_in_plain_text():
+    thread = review.Thread(id="a1", author="sato_k", body="b")
+    reading = review.ThreadView(mr(), thread).reading()
+    assert board.MESSAGES["review_absent"]["ja"] in reading.plain
+
+
+# ---- the cursor survives the app losing focus ----
+
+@pytest.mark.asyncio
+async def test_the_keys_still_find_a_row_after_the_app_is_blurred(ui):
+    """herdr blurs the app when another pane takes the terminal's focus.
+
+    Textual lets go of the focused widget with it, and without this the board
+    answers nothing: space, enter and the arrows all look up `self.focused`.
+    """
+    async with ui.run_test() as pilot:
+        await settled(ui, pilot)
+        await pilot.press("down")
+        await pilot.pause()
+        assert ui.cursor == ui.rows[1].mr.key
+
+        ui.screen.set_focus(None)
+        await pilot.pause()
+        assert ui.focused is None
+
+        await pilot.press("space")
+        await pilot.pause()
+        assert ui.rows[1].expanded is True
+
+
+# ---- threads are rows of their own ----
+
+def ui_with_threads(monkeypatch, *threads):
+    app = app_with(monkeypatch, statuses={})
+    row = review.Row(mr(iid=412))
+    row.threads = list(threads)
+    app.rows = [row]
+    monkeypatch.setattr(app, "load", app.populate)
+    return app
+
+
+@pytest.mark.asyncio
+async def test_a_threads_row_appears_only_while_its_merge_request_is_open(monkeypatch):
+    """A thread of a closed merge request is not on screen, so skip it."""
+    app = ui_with_threads(monkeypatch,
+                          review.Thread(id="a1", author="sato_k", body="first"),
+                          review.Thread(id="b2", author="tanaka_y", body="second"))
+    async with app.run_test() as pilot:
+        await settled(app, pilot)
+        assert [line.key for line in app.navigable()] == ["my-group-my-app-412"]
+        await pilot.press("space")
+        await pilot.pause()
+        assert [line.key for line in app.navigable()] == [
+            "my-group-my-app-412", "my-group-my-app-412-a1", "my-group-my-app-412-b2"]
+
+
+@pytest.mark.asyncio
+async def test_the_arrows_walk_into_the_threads_and_back_out(monkeypatch):
+    app = ui_with_threads(monkeypatch,
+                          review.Thread(id="a1", author="sato_k", body="first"),
+                          review.Thread(id="b2", author="tanaka_y", body="second"))
+    async with app.run_test() as pilot:
+        await settled(app, pilot)
+        await pilot.press("space")
+        await pilot.pause()
+        await pilot.press("down")
+        await pilot.pause()
+        assert app.cursor == "my-group-my-app-412-a1"
+        await pilot.press("space")
+        await pilot.pause()
+        assert app.rows[0].threads[0].expanded is True
+        await pilot.press("up")
+        await pilot.pause()
+        assert app.cursor == "my-group-my-app-412"
+
+
+@pytest.mark.asyncio
+async def test_enter_on_a_thread_sends_that_thread_alone(monkeypatch):
+    first = review.Thread(id="a1", author="sato_k", body="first")
+    second = review.Thread(id="b2", author="tanaka_y", body="second")
+    app = ui_with_threads(monkeypatch, first, second)
+    sent: list[list[str]] = []
+    monkeypatch.setattr(review.ReviewApp, "ask",
+                        lambda self, view, one=None: sent.append(
+                            [one.id] if one else [th.id for th in view.row.threads]))
+    async with app.run_test() as pilot:
+        await settled(app, pilot)
+        await pilot.press("space")
+        await pilot.pause()
+        await pilot.press("down")
+        await pilot.press("down")
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert sent == [["b2"]]
+
+
+@pytest.mark.asyncio
+async def test_enter_on_the_merge_request_sends_every_thread(monkeypatch):
+    app = ui_with_threads(monkeypatch,
+                          review.Thread(id="a1", author="sato_k", body="first"),
+                          review.Thread(id="b2", author="tanaka_y", body="second"))
+    sent: list[list[str]] = []
+    monkeypatch.setattr(review.ReviewApp, "ask",
+                        lambda self, view, one=None: sent.append(
+                            [one.id] if one else [th.id for th in view.row.threads]))
+    async with app.run_test() as pilot:
+        await settled(app, pilot)
+        await pilot.press("enter")
+        await pilot.pause()
+        assert sent == [["a1", "b2"]]
+
+
+def test_the_prompt_for_one_thread_names_only_that_threads_file():
+    text = review.prompt_for(mr(), [THREADS[1]])
+    assert str(review.review_path(mr(), THREADS[1])) in text
+    assert str(review.review_path(mr(), THREADS[0])) not in text
+    assert "1 件あります" in text
