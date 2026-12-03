@@ -375,14 +375,19 @@ session uses it; a session opened for an issue takes its directory from
 `project_dirs`, like every other session.
 
 Each row is one open merge request: its number, the issue key its branch names,
-whose turn it is, how many comments it has, and the state
-of the session it would be discussed in. A dependency bot's merge requests, and
+whose turn it is, how many comments it has, the thumbs up it carries, and the
+state of the session it would be discussed in. A dependency bot's merge requests, and
 its automatic notices inside a discussion, are left out — neither is a review.
 
 Whose turn it is comes from who wrote last in each thread: a thread nobody has
 answered since someone else wrote is yours (`● yours`), one you answered last
 is theirs (`◐ theirs`), and a merge request with no thread left open is
 settled (`○ settled`). One thread waiting on you makes the whole row yours.
+
+The `👍` column is read, never given: a merge request shows its own thumbs up,
+a thread the ones its comments carry. GitLab serves award emoji per comment
+and nowhere else, so the board asks once per comment of the threads it shows —
+the unresolved ones only.
 
 - `space` opens a merge request: its unresolved threads, each a row of its own,
   closed. `space` on one of those opens the comment itself and what Claude

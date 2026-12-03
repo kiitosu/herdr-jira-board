@@ -109,6 +109,10 @@ class Thread:
     expanded: bool = False
     asked_at: str = ""  # when the board last sent it; "" = never this run
     review: str = ""  # what the session wrote about this thread
+    # The comments this thread is made of. Kept because GitLab serves award
+    # emoji per comment and nowhere else, so reading them needs the ids.
+    note_ids: tuple[int, ...] = ()
+    thumbs: int = 0  # 👍 across those comments
 
     def where(self) -> str:
         if not self.path:
@@ -129,6 +133,7 @@ class MergeRequest:
     notes: int
     resolved: bool
     mine: bool
+    upvotes: int = 0  # 👍 on the merge request itself
 
     @property
     def key(self) -> str:
@@ -262,9 +267,40 @@ class GitLab:
                     line=int(line) if isinstance(line, int) else None,
                     mine=(first.get("author") or {}).get("id") == self.cfg.author_id,
                     waiting_on_me=(last.get("author") or {}).get("id") != self.cfg.author_id,
+                    note_ids=tuple(
+                        n["id"] for n in real if isinstance(n.get("id"), int)
+                    ),
                 )
             )
         return out
+
+    def thumbs(self, mr: MergeRequest, thread: Thread) -> int:
+        """How many 👍 a thread carries, counted over its comments.
+
+        This GitLab serves award emoji per comment and nowhere else: not on
+        the discussions list, and not on GraphQL's Note either. So it is one
+        request per comment — of the unresolved threads only, which is a
+        handful. A comment that will not answer is read as nothing rather
+        than losing the whole count.
+        """
+        total = 0
+        for note_id in thread.note_ids:
+            try:
+                raw = self._get(
+                    f"projects/{self._encoded(mr.project)}/merge_requests/"
+                    f"{mr.iid}/notes/{note_id}/award_emoji",
+                    {"per_page": 100},
+                )
+            except httpx.HTTPError:
+                continue
+            if not isinstance(raw, list):
+                continue
+            total += sum(
+                1
+                for award in raw
+                if isinstance(award, dict) and award.get("name") == "thumbsup"
+            )
+        return total
 
     def _mr(self, project: str, raw: dict, *, mine: bool) -> MergeRequest:
         return MergeRequest(
@@ -275,6 +311,8 @@ class GitLab:
             author=str((raw.get("author") or {}).get("username") or ""),
             url=str(raw.get("web_url") or ""),
             notes=int(raw.get("user_notes_count") or 0),
+            # In the list response already, so the badge costs no request.
+            upvotes=int(raw.get("upvotes") or 0),
             # GitLab answers this per merge request, so the list costs one call
             # whether it holds five merge requests or fifty.
             resolved=bool(raw.get("blocking_discussions_resolved", True)),
@@ -366,10 +404,15 @@ def pad(text: str, width: int) -> str:
     return text + " " * max(1, width - cell_len(text))
 
 
-# Column widths: the marker, then merge request, issue, state, notes, session.
-# The title takes whatever is left, so it has no width of its own.
+# Column widths: the marker, then merge request, issue, state, notes, thumbs
+# up, session. The title takes whatever is left, so it has no width of its own.
 MARKER_WIDTH = 2
-COLUMNS = {"mr": 7, "issue": 15, "state": 11, "notes": 5, "session": 11}
+COLUMNS = {"mr": 7, "issue": 15, "state": 11, "notes": 5, "thumbs": 5, "session": 11}
+
+
+def thumbs_label(count: int) -> str:
+    """`👍 2`, or nothing at all when nobody has given one."""
+    return f"👍 {count}" if count else ""
 
 
 def column_header() -> Text:
@@ -473,6 +516,7 @@ class ThreadView(Line):
                         COLUMNS["state"]),
                     style="yellow" if th.waiting_on_me else "cyan")
         text.append(pad(th.author, 16), style="cyan" if th.mine else "yellow")
+        text.append(pad(thumbs_label(th.thumbs), COLUMNS["thumbs"]), style="green")
         if where := th.where():
             text.append(f"{where}  ", style="dim")
         first = th.body.splitlines()[0] if th.body.splitlines() else ""
@@ -547,6 +591,7 @@ class RowView(Line):
         else:
             text.append(pad(t("state_theirs"), COLUMNS["state"]), style="cyan")
         text.append(pad(f"{mr.notes}", COLUMNS["notes"]), style="dim")
+        text.append(pad(thumbs_label(mr.upvotes), COLUMNS["thumbs"]), style="green")
         text.append(pad(self.session_label(), COLUMNS["session"]), style=self.session_style())
         if not mr.mine:
             text.append(f"{mr.author} ", style="dim")
@@ -675,6 +720,8 @@ class ReviewApp(App):
             except httpx.HTTPError:
                 continue  # leave GitLab's own answer standing for this one
             row.mr.resolved = not row.threads
+            for thread in row.threads:
+                thread.thumbs = self.gitlab.thumbs(row.mr, thread)
 
     def annotate(self) -> None:
         """Fill in each row's session and whatever the session already wrote."""

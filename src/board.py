@@ -319,6 +319,7 @@ MESSAGES: dict[str, dict[str, str]] = {
     "col_issue": {"en": "Issue", "ja": "課題"},
     "col_state": {"en": "State", "ja": "状態"},
     "col_notes": {"en": "Note", "ja": "件数"},
+    "col_thumbs": {"en": "👍", "ja": "👍"},
     "col_session": {"en": "Session", "ja": "セッション"},
     "col_title": {"en": "Title", "ja": "タイトル"},
     "expand_collapse": {"en": "Expand / collapse", "ja": "開く / 閉じる"},

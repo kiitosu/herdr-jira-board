@@ -722,3 +722,83 @@ def test_the_prompt_for_one_thread_names_only_that_threads_file():
     assert str(review.review_path(mr(), THREADS[1])) in text
     assert str(review.review_path(mr(), THREADS[0])) not in text
     assert "1 件あります" in text
+
+
+# ---- the thumbs up a merge request and its threads already carry ----
+
+class RoutedClient:
+    """A fake GitLab that answers by URL, so award calls can differ per note."""
+
+    def __init__(self, routes, fail=()):
+        self.routes = routes
+        self.fail = tuple(fail)
+        self.calls = []
+
+    def get(self, url, params=None):
+        self.calls.append(url)
+        if any(url.endswith(tail) for tail in self.fail):
+            raise httpx.HTTPError("down")
+        for tail, payload in self.routes.items():
+            if url.endswith(tail):
+                return FakeResponse(payload)
+        return FakeResponse([])
+
+
+def gitlab_routed(routes, fail=()) -> review.GitLab:
+    cfg = board.GitLabConfig("gitlab.example.com", ("my-group/my-app",), 7)
+    gl = review.GitLab.__new__(review.GitLab)
+    gl.cfg = cfg
+    gl.client = RoutedClient(routes, fail)
+    return gl
+
+
+def test_a_thread_keeps_the_ids_of_its_comments():
+    """Award emoji are served per comment, so the ids have to survive."""
+    gl = gitlab_with(
+        [{"id": "eeeeee55",
+          "notes": [
+              {"id": 1, "body": "why?", "resolvable": True, "resolved": False,
+               "author": {"username": "sato_k", "id": 9}},
+              {"id": 2, "body": "because", "resolvable": True, "resolved": False,
+               "author": {"username": "you", "id": 7}},
+          ]}]
+    )
+    assert gl.threads(mr())[0].note_ids == (1, 2)
+
+
+def test_thumbs_counts_only_thumbs_up_over_a_threads_comments():
+    gl = gitlab_routed({
+        "notes/1/award_emoji": [{"name": "thumbsup"}, {"name": "tada"}],
+        "notes/2/award_emoji": [{"name": "thumbsup"}],
+    })
+    thread = review.Thread(id="e", author="sato_k", body="why?", note_ids=(1, 2))
+    assert gl.thumbs(mr(), thread) == 2
+
+
+def test_one_unreadable_comment_does_not_lose_the_rest_of_the_count():
+    gl = gitlab_routed({"notes/2/award_emoji": [{"name": "thumbsup"}]},
+                       fail=("notes/1/award_emoji",))
+    thread = review.Thread(id="e", author="sato_k", body="why?", note_ids=(1, 2))
+    assert gl.thumbs(mr(), thread) == 1
+
+
+def test_a_thread_with_no_comments_asks_gitlab_nothing():
+    gl = gitlab_routed({})
+    assert gl.thumbs(mr(), review.Thread(id="e", author="sato_k", body="why?")) == 0
+    assert gl.client.calls == []
+
+
+def test_a_merge_request_shows_the_thumbs_up_it_has():
+    head = review.RowView(review.Row(mr(upvotes=2))).render_head().plain
+    assert "\N{THUMBS UP SIGN} 2" in head
+
+
+def test_a_merge_request_nobody_gave_a_thumbs_up_shows_none():
+    head = review.RowView(review.Row(mr(upvotes=0))).render_head().plain
+    assert "\N{THUMBS UP SIGN}" not in head
+
+
+def test_a_thread_shows_the_thumbs_up_it_has():
+    thread = review.Thread(id="eeeeee", author="sato_k", body="why?", thumbs=1)
+    head = review.ThreadView(mr(), thread).render_head().plain
+    assert "\N{THUMBS UP SIGN} 1" in head
