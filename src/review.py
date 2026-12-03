@@ -247,6 +247,15 @@ class GitLab:
             ]
             if not real:
                 continue
+            # On someone else's merge request, only the threads you are in are
+            # yours to answer. A discussion between other people is not waiting
+            # on you whoever wrote last, and counting it would have the row
+            # wait on a conversation you never joined. A merge request left
+            # with none of your threads open is settled, as far as you go.
+            if not mr.mine and not any(
+                (n.get("author") or {}).get("id") == self.cfg.author_id for n in real
+            ):
+                continue
             # Only a diff discussion can be resolved. A plain comment carries no
             # `resolved` at all, and reading its absence as "settled" would drop
             # every question asked outside the diff.

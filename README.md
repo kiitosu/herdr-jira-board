@@ -384,6 +384,11 @@ answered since someone else wrote is yours (`● yours`), one you answered last
 is theirs (`◐ theirs`), and a merge request with no thread left open is
 settled (`○ settled`). One thread waiting on you makes the whole row yours.
 
+On someone else's merge request only the threads you wrote in are counted. A
+discussion between two other people is not waiting on you whoever wrote last,
+and one whose points you have all answered reads as settled — your part of
+that review is done, whatever is left between them.
+
 The `👍` column is read, never given: a merge request shows its own thumbs up,
 a thread the ones its comments carry. GitLab serves award emoji per comment
 and nowhere else, so the board asks once per comment of the threads it shows —

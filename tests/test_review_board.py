@@ -802,3 +802,45 @@ def test_a_thread_shows_the_thumbs_up_it_has():
     thread = review.Thread(id="eeeeee", author="sato_k", body="why?", thumbs=1)
     head = review.ThreadView(mr(), thread).render_head().plain
     assert "\N{THUMBS UP SIGN} 1" in head
+
+
+# ---- on someone else's merge request, only your own threads count ----
+
+def thread_of(*authors, discussion_id="ffffff66"):
+    """One open discussion written by these users, in order."""
+    return [{"id": discussion_id,
+             "notes": [{"body": f"note {i}", "resolvable": True, "resolved": False,
+                        "author": {"username": name, "id": uid}}
+                       for i, (name, uid) in enumerate(authors)]}]
+
+
+def test_a_thread_you_never_joined_is_not_yours_to_answer():
+    """Two other people arguing on their merge request is not your review."""
+    gl = gitlab_with(thread_of(("sato_k", 9), ("tanaka_y", 11)))
+    assert gl.threads(mr(mine=False)) == []
+
+
+def test_a_thread_you_wrote_in_counts_on_someone_elses_merge_request():
+    gl = gitlab_with(thread_of(("sato_k", 9), ("you", 7)))
+    threads = gl.threads(mr(mine=False))
+    assert [th.id for th in threads] == ["ffffff"]
+    assert threads[0].waiting_on_me is False
+
+
+def test_their_answer_to_your_point_waits_on_you():
+    gl = gitlab_with(thread_of(("you", 7), ("sato_k", 9)))
+    assert gl.threads(mr(mine=False))[0].waiting_on_me is True
+
+
+def test_every_open_thread_counts_on_your_own_merge_request():
+    """On yours, a thread between two reviewers is still yours to land."""
+    gl = gitlab_with(thread_of(("sato_k", 9), ("tanaka_y", 11)))
+    assert [th.id for th in gl.threads(mr(mine=True))] == ["ffffff"]
+
+
+def test_someone_elses_merge_request_with_none_of_your_threads_reads_settled():
+    row = review.Row(mr(mine=False, resolved=False))
+    row.threads = []
+    row.mr.resolved = not row.threads
+    head = review.RowView(row).render_head().plain
+    assert board.MESSAGES["state_settled"]["ja"] in head
