@@ -107,3 +107,19 @@ api_token = ""
 # Defaults to your home directory when not set.
 [project_dirs]
 # PROJ = "~/repos/proj"
+
+# Optional: the review board (a second tab, listing merge requests). Without
+# this section the review board reports that it is not configured and exits.
+# The token is never read from here: set GITLAB_TOKEN in the environment.
+# `author_id` is your numeric GitLab user id — GET /api/v4/user returns it.
+# [gitlab]
+# host = "gitlab.example.com"
+# projects = ["my-group/my-app"]
+# author_id = 0
+# scheme = "https"   # "http" for a self-hosted instance without TLS
+#
+# Where each project is checked out on this machine. Only a throwaway
+# session for a merge request with no issue key uses it; without an entry
+# that session opens in your home directory.
+# [gitlab.dirs]
+# "my-group/my-app" = "~/repos/my-app"

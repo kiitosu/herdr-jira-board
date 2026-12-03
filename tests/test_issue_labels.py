@@ -154,7 +154,7 @@ async def test_shift_arrows_slide_a_footer_that_does_not_fit(app):
     async with app.run_test(size=(40, 20)) as pilot:
         await wait_for(pilot, lambda: list(app.query(board.Card)))
         footer = app.query_one(board.BoardFooter)
-        assert footer.max_scroll_x > 0, "the footer should not fit at 40 columns"
+        await wait_for(pilot, lambda: footer.max_scroll_x > 0)
 
         await pilot.press("shift+right")
         await wait_for(pilot, lambda: footer.scroll_x > 0)
@@ -168,7 +168,7 @@ async def test_the_arrows_beside_the_footer_slide_it(app):
     async with app.run_test(size=(40, 20)) as pilot:
         await wait_for(pilot, lambda: list(app.query(board.Card)))
         footer = app.query_one(board.BoardFooter)
-        assert footer.max_scroll_x > 0, "the footer should not fit at 40 columns"
+        await wait_for(pilot, lambda: footer.max_scroll_x > 0)
 
         await pilot.click("#footer-right")
         await wait_for(pilot, lambda: footer.scroll_x > 0)
@@ -190,6 +190,8 @@ async def test_the_wheel_over_the_footer_slides_it_too(app):
     async with app.run_test(size=(40, 20)) as pilot:
         await wait_for(pilot, lambda: list(app.query(board.Card)))
         footer = app.query_one(board.BoardFooter)
+        # The footer has to be laid out before it has anywhere to scroll to.
+        await wait_for(pilot, lambda: footer.max_scroll_x > 0)
 
         footer.post_message(wheel(footer, events.MouseScrollDown))
         await wait_for(pilot, lambda: footer.scroll_x > 0)

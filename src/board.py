@@ -170,6 +170,8 @@ MESSAGES: dict[str, dict[str, str]] = {
     "launching_already": {"en": "A session for {key} is already starting…",
                           "ja": "{key} のセッションを起動中です…"},
     "launching": {"en": "Starting a session for {key}…", "ja": "{key} のセッションを起動しています…"},
+    "review_settled": {"en": "No open comments.",
+                       "ja": "未解決のコメントはありません。"},
     "focus_failed": {"en": "{key}: cannot focus the session: {error}",
                      "ja": "{key}: セッションへ移動できません: {error}"},
     "preview_title": {"en": "{key} — last reply", "ja": "{key} の最後の返答"},
@@ -249,6 +251,14 @@ MESSAGES: dict[str, dict[str, str]] = {
                "終えないでください。変化があれば、その場で状態の更新まで行ってください。"),
     },
     "companion": {"en": "Companion session", "ja": "相棒セッション"},
+    "review_board": {"en": "Review board / companion",
+                     "ja": "レビューボード / 相棒"},
+    "review_swapping": {"en": "Swapping the pane…", "ja": "ペインを入れ替え中…"},
+    "review_opened": {"en": "The review board took the companion's place",
+                      "ja": "相棒の位置をレビューボードに入れ替えました"},
+    "review_closed": {"en": "The companion is back", "ja": "相棒セッションに戻しました"},
+    "review_failed": {"en": "Could not swap the pane: {error}",
+                      "ja": "ペインを入れ替えられませんでした: {error}"},
     "companion_opening": {"en": "Opening the companion session…",
                           "ja": "相棒セッションを開いています…"},
     "companion_opened": {"en": "The companion session is ready",
@@ -278,6 +288,69 @@ MESSAGES: dict[str, dict[str, str]] = {
         "ja": "説明:\n{description}",
     },
     "description_truncated": {"en": "… (truncated)", "ja": "…（以下省略）"},
+    # ---- review board ----
+    "gitlab_missing": {
+        "en": ("No [gitlab] section in the config file.\n"
+               "Add host, projects and author_id to open the review board\n"
+               "(see config.toml.example)."),
+        "ja": ("設定ファイルに [gitlab] がありません。\n"
+               "host・projects・author_id を書くとレビューボードが開きます\n"
+               "(config.toml.example 参照)。"),
+    },
+    "gitlab_token_missing": {
+        "en": "GITLAB_TOKEN is not set. The review board reads it from the environment.",
+        "ja": "GITLAB_TOKEN が設定されていません。レビューボードは環境変数から読みます。",
+    },
+    "gitlab_failed": {
+        "en": "GitLab request failed: {detail}",
+        "ja": "GitLab の取得に失敗しました: {detail}",
+    },
+    "section_mine": {"en": "Your merge requests", "ja": "自分の MR"},
+    "section_commented": {"en": "Merge requests you commented on", "ja": "コメントした MR"},
+    # Column headings. Each must fit the width its column is padded to
+    # (COLUMNS in review.py), or the heading pushes the rest out of line.
+    "focus_failed": {"en": "Could not open the session tab: {detail}",
+                     "ja": "セッションのタブを開けませんでした: {detail}"},
+    # Row states. Each must fit COLUMNS["state"] less the space `pad` keeps.
+    "state_settled": {"en": "○ settled", "ja": "○ 解決済"},
+    "state_yours": {"en": "● yours", "ja": "● 自分待ち"},
+    "state_theirs": {"en": "◐ theirs", "ja": "◐ 相手待ち"},
+    "col_mr": {"en": "MR", "ja": "MR"},
+    "col_issue": {"en": "Issue", "ja": "課題"},
+    "col_state": {"en": "State", "ja": "状態"},
+    "col_notes": {"en": "Note", "ja": "件数"},
+    "col_session": {"en": "Session", "ja": "セッション"},
+    "col_title": {"en": "Title", "ja": "タイトル"},
+    "expand_collapse": {"en": "Expand / collapse", "ja": "開く / 閉じる"},
+    "ask_claude": {"en": "Ask Claude", "ja": "Claude に作らせる"},
+    "close_temp_sessions": {"en": "Close finished temp sessions", "ja": "終わった一時セッションを閉じる"},
+    "scroll_body": {"en": "Scroll the board", "ja": "盤面をスクロール"},
+    "review_absent": {
+        "en": "Nothing written yet. Press enter to ask Claude.",
+        "ja": "まだ作られていません。enter で Claude に作らせます。",
+    },
+    "review_pending": {
+        "en": "The session is writing it… (asked at {at})",
+        "ja": "セッションが作成しています…（{at} に依頼）",
+    },
+    "no_open_threads": {
+        "en": "!{iid} has no unresolved comments.",
+        "ja": "!{iid} に未解決のコメントはありません。",
+    },
+    "session_busy": {
+        "en": "That session is working ({key}); nothing was sent.",
+        "ja": "セッションが作業中のため送りませんでした（{key}）。",
+    },
+    "asked": {"en": "Sent !{iid} to its session.", "ja": "!{iid} をセッションに送りました。"},
+    "send_failed": {"en": "Could not send: {detail}", "ja": "送信できませんでした: {detail}"},
+    "no_temp_sessions": {
+        "en": "No temporary sessions are open.",
+        "ja": "一時セッションはありません。",
+    },
+    "temp_sessions_closed": {
+        "en": "Closed {count} temporary session(s).",
+        "ja": "一時セッションを {count} 件閉じました。",
+    },
 }
 
 
@@ -419,6 +492,53 @@ class BoardPriorityRule:
         return not self.priority or self.priority.casefold() == issue.priority.casefold()
 
 
+@dataclass(frozen=True)
+class GitLabConfig:
+    """Where the review board reads merge requests from.
+
+    Only the host and the projects live here. The token is read from the
+    environment (`GITLAB_TOKEN`) so a config file never has to hold one.
+    """
+
+    host: str
+    projects: tuple[str, ...]
+    author_id: int
+    scheme: str = "https"
+    # GitLab project path -> the checkout on this machine. Only a throwaway
+    # session needs it: one opened for an issue takes its directory from
+    # `project_dirs` like every other session does.
+    dirs: dict[str, str] = field(default_factory=dict)
+
+    @classmethod
+    def parse(cls, raw: object) -> "GitLabConfig | None":
+        """The `[gitlab]` table, or None when it is absent or unusable.
+
+        None is what keeps the review board out of a setup that has not asked
+        for it: without a host, a project and a user id there is nothing to
+        show, so the entry point says so instead of opening an empty board.
+        """
+        if not isinstance(raw, dict):
+            return None
+        host = str(raw.get("host") or "").strip().rstrip("/")
+        projects = tuple(str(p).strip() for p in (raw.get("projects") or []) if str(p).strip())
+        try:
+            author_id = int(raw.get("author_id") or 0)
+        except (TypeError, ValueError):
+            author_id = 0
+        if not host or not projects or author_id <= 0:
+            return None
+        scheme = str(raw.get("scheme") or "https").strip() or "https"
+        dirs = {str(k): str(v) for k, v in (raw.get("dirs") or {}).items() if v}
+        return cls(host, projects, author_id, scheme, dirs)
+
+    def api(self, path: str) -> str:
+        return f"{self.scheme}://{self.host}/api/v4/{path.lstrip('/')}"
+
+    def dir_of(self, project: str) -> str:
+        """The checkout for a project, or the home directory when none is set."""
+        return os.path.expanduser(self.dirs.get(project, "~"))
+
+
 @dataclass
 class Config:
     site: str
@@ -438,6 +558,9 @@ class Config:
     project_dirs: dict[str, str] = field(default_factory=dict)
     # Whether the session preview starts on; `p` toggles it for the session.
     preview: bool = True
+    # Where the review board reads merge requests from; None = not configured,
+    # which is how a Jira-only setup keeps the review board out of its way.
+    gitlab: "GitLabConfig | None" = None
 
     @classmethod
     def load(cls, path: Path | None = None) -> "Config":
@@ -474,6 +597,7 @@ class Config:
                               for k, v in (raw.get("issuetype_colors") or {}).items() if v},
             project_dirs=raw.get("project_dirs", {}),
             preview=bool(raw.get("preview", True)),
+            gitlab=GitLabConfig.parse(raw.get("gitlab")),
         )
 
 
@@ -1114,6 +1238,51 @@ def start_claude(pane_id: str, name: str, *agent_args: str) -> dict:
     return {}
 
 
+REVIEW_PANE_LABEL = "Review Board"
+
+
+def review_pane() -> str:
+    """The review board's pane in the board's own tab ("" when it is not open).
+
+    Found by its label rather than remembered, so the board can be restarted
+    with the review board already up and still know which pane that is.
+    """
+    tab_id = os.environ.get("HERDR_TAB_ID") or ""
+    try:
+        panes = find_key(herdr("pane", "list"), "panes") or []
+    except (subprocess.CalledProcessError, OSError):
+        return ""
+    for pane in panes:
+        if not isinstance(pane, dict) or str(pane.get("label") or "") != REVIEW_PANE_LABEL:
+            continue
+        if tab_id and str(pane.get("tab_id") or "") != tab_id:
+            continue
+        return str(pane.get("pane_id") or "")
+    return ""
+
+
+def open_review_pane() -> str:
+    """Open the review board under the board, across the width of the tab.
+
+    Splitting downwards puts it beside whatever is already in the tab, not
+    under the board alone, so this is called while the board is the only pane
+    there; the companion is then split off the board again and the tab reads
+
+        [ board ][ companion ]
+        [     review board   ]
+    """
+    own_pane = os.environ.get("HERDR_PANE_ID")
+    if not own_pane:
+        raise RuntimeError(t("no_pane_env"))
+    opened = herdr("plugin", "pane", "open", "--plugin", "jira-board",
+                   "--entrypoint", "review", "--placement", "split",
+                   "--target-pane", own_pane, "--direction", "down")
+    pane_id = find_key(opened, "pane_id")
+    if not pane_id:
+        raise RuntimeError(t("no_pane_id", data=opened))
+    return str(pane_id)
+
+
 def open_companion() -> bool:
     """Put the companion session in a pane beside the board. True when it resumed.
 
@@ -1287,9 +1456,13 @@ def wait_for_trust(pane_id: str, timeout: float | None = None) -> bool:
         time.sleep(1.0)
 
 
-def launch_claude(issue: Issue, cfg: Config, description: str = "",
-                  resume_session: str = "") -> tuple[str, str, bool, bool]:
-    """Create a tab for the issue and launch Claude.
+def launch_agent_tab(label: str, cwd: str, prompt: str, *, name_base: str,
+                     env: dict[str, str] | None = None,
+                     resume_session: str = "") -> tuple[str, str, bool, bool]:
+    """Create a tab, start Claude in it, and send it one prompt.
+
+    The one place that knows how a session is brought up, so the folder-trust
+    question is handled the same way for every board that opens one.
 
     With resume_session the recorded Claude session is resumed, so the same
     conversation comes back after its pane (or herdr itself) was closed; a
@@ -1298,17 +1471,18 @@ def launch_claude(issue: Issue, cfg: Config, description: str = "",
 
     Returns (pane_id, Claude session id, resumed, prompt sent).
     """
-    project = issue.key.split("-")[0]
-    cwd = os.path.expanduser(cfg.project_dirs.get(project, "~"))
-    tab = herdr(
-        "tab", "create", "--cwd", cwd, "--label", issue.key,
-        "--env", f"JIRA_ISSUE_KEY={issue.key}", "--no-focus",
-    )
+    env_args: list[str] = []
+    for key, value in (env or {}).items():
+        env_args += ["--env", f"{key}={value}"]
+    # The tab takes focus as it is made, not once the prompt has landed:
+    # bringing a session up takes the better part of a minute, and watching it
+    # start beats staring at a board that says nothing is happening.
+    tab = herdr("tab", "create", "--cwd", cwd, "--label", label, *env_args)
     pane_id = find_key(tab, "active_pane_id") or find_key(tab, "pane_id")
     if not pane_id:
         raise RuntimeError(t("no_pane_id", data=tab))
     try:
-        agent_name = f"{issue.key.lower()}-{str(pane_id).split(':')[-1].lower()}"
+        agent_name = f"{name_base.lower()}-{str(pane_id).split(':')[-1].lower()}"
         resumed = False
         if resume_session:
             try:
@@ -1324,16 +1498,14 @@ def launch_claude(issue: Issue, cfg: Config, description: str = "",
         sent = resumed
         if not resumed:
             if awaiting_trust(str(pane_id)):
-                # Only the user can answer, so show them the question, and keep
-                # the tab whichever way they answer — closing it as an empty tab
-                # would take the session with it.
-                if tab_id := find_key(tab, "tab_id"):
-                    herdr("tab", "focus", str(tab_id))
+                # Only the user can answer. The tab is already in front of
+                # them; keep it whichever way they answer, since closing it as
+                # an empty tab would take the session with it.
                 sent = wait_for_trust(str(pane_id))
             else:
                 sent = True
             if sent:
-                send_prompt(str(pane_id), initial_prompt(issue, cfg, description))
+                send_prompt(str(pane_id), prompt)
     except subprocess.CalledProcessError as e:
         # Don't leave the empty tab behind on failure
         tab_id = find_key(tab, "tab_id")
@@ -1346,6 +1518,27 @@ def launch_claude(issue: Issue, cfg: Config, description: str = "",
         raise RuntimeError(t("herdr_failed", command=" ".join(e.cmd[1:3]), detail=detail)) from e
     session = str((find_key(started, "agent_session") or {}).get("value") or "")
     return str(pane_id), session, resumed, sent
+
+
+def issue_dir(cfg: Config, key: str) -> str:
+    """The working directory a session for this issue key opens in."""
+    return os.path.expanduser(cfg.project_dirs.get(key.split("-")[0], "~"))
+
+
+def launch_claude(issue: Issue, cfg: Config, description: str = "",
+                  resume_session: str = "") -> tuple[str, str, bool, bool]:
+    """Create a tab for the issue and launch Claude.
+
+    Returns (pane_id, Claude session id, resumed, prompt sent).
+    """
+    return launch_agent_tab(
+        issue.key,
+        issue_dir(cfg, issue.key),
+        initial_prompt(issue, cfg, description),
+        name_base=issue.key,
+        env={"JIRA_ISSUE_KEY": issue.key},
+        resume_session=resume_session,
+    )
 
 
 BROWSER_OPENERS = ("wslview", "xdg-open", "open")
@@ -1798,6 +1991,7 @@ class BoardApp(App):
         Binding("t", "transition", t("transition_status")),
         Binding("l", "phase_label", t("phase_label")),
         Binding("c", "companion", t("companion")),
+        Binding("v", "review", t("review_board")),
         Binding("p", "toggle_preview", t("toggle_preview")),
         Binding("h", "toggle_hidden", t("toggle_hidden")),
         Binding("L", "toggle_labels", t("toggle_labels")),
@@ -1833,6 +2027,7 @@ class BoardApp(App):
         self._launching: set[str] = set()
         self._moving = False
         self._opening_companion = False
+        self._swapping_review = False
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -2361,6 +2556,54 @@ class BoardApp(App):
             self._opening_companion = False
         self.call_from_thread(
             self.notify, t("companion_resumed") if resumed else t("companion_opened"))
+
+    # ---- review board
+
+    def action_review(self) -> None:
+        """Swap the pane beside the board between companion and review board.
+
+        herdr cannot stack panes, so the two take turns in the one place next
+        to the board. Nothing is lost either way: the companion's conversation
+        is recorded and resumed, and the review board holds no state of its own.
+        """
+        if self._swapping_review:
+            self.notify(t("review_swapping"))
+            return
+        self._swapping_review = True
+        self.run_review()
+
+    @work(thread=True)
+    def run_review(self) -> None:
+        try:
+            if pane := review_pane():
+                # Closing it leaves the board and the companion side by side,
+                # which is where they were before: nothing to rebuild.
+                herdr("pane", "close", pane)
+                message = t("review_closed")
+            else:
+                # The review board has to be split off a tab holding only the
+                # board, or it lands under the board alone instead of across
+                # the tab. So the companion steps out and comes back after.
+                companion = companion_pane()
+                beside = bool(companion) and self.in_own_tab(companion)
+                if beside:
+                    herdr("pane", "close", companion["pane_id"])
+                open_review_pane()
+                if beside:
+                    open_companion()
+                message = t("review_opened")
+        except Exception as e:  # noqa: BLE001
+            self.call_from_thread(self.notify, t("review_failed", error=e), severity="error")
+            return
+        finally:
+            self._swapping_review = False
+        self.call_from_thread(self.notify, message)
+
+    @staticmethod
+    def in_own_tab(pane: dict[str, str]) -> bool:
+        """Whether a pane sits in the board's tab, so closing it is the board's to do."""
+        tab_id = os.environ.get("HERDR_TAB_ID") or ""
+        return bool(tab_id) and pane.get("tab_id") == tab_id
 
     def focus_pane(self, pane_id: str) -> None:
         try:

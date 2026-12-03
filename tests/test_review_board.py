@@ -1,0 +1,605 @@
+"""The review board: what it reads, what it sends, and which session it sends to.
+
+The board makes no judgements of its own — Claude writes the reading and the
+user sends the replies — so what is worth testing is the wiring: which branch
+belongs to which issue, which threads count as open, which of the two prompts
+a merge request gets, and when a recorded session is no longer one.
+"""
+
+import os
+
+import httpx
+import pytest
+
+import board
+import review
+
+
+CFG_RAW = {
+    "site": "https://example.atlassian.net",
+    "email": "you@example.com",
+    "api_token": "t",
+    "gitlab": {"host": "gitlab.example.com", "projects": ["my-group/my-app"], "author_id": 7},
+    "project_dirs": {"ABC": "~/repos/my-app"},
+}
+
+
+@pytest.fixture(autouse=True)
+def isolated_review_state(tmp_path, monkeypatch):
+    """Keep the review board's own files out of the real state directory."""
+    monkeypatch.setattr(review, "REVIEWS_DIR", tmp_path / "reviews")
+    monkeypatch.setattr(review, "MR_SESSIONS_PATH", tmp_path / "mr_sessions.json")
+    monkeypatch.setattr(review, "STATE_DIR", tmp_path)
+
+
+def mr(**kwargs) -> review.MergeRequest:
+    base = dict(
+        project="my-group/my-app", iid=412, title="t", branch="ABC-123/slug",
+        author="you", url="https://gitlab.example.com/my-group/my-app/-/merge_requests/412",
+        notes=5, resolved=False, mine=True,
+    )
+    return review.MergeRequest(**{**base, **kwargs})
+
+
+# ---- branch -> issue key ----
+
+@pytest.mark.parametrize(
+    "branch,expected",
+    [
+        ("ABC-123/add-tax", "ABC-123"),
+        ("ABC-123-add-tax", "ABC-123"),
+        ("ABC-123", "ABC-123"),
+        ("ABC1-99/x", "ABC1-99"),
+        ("feature/ABC-123-add-tax", ""),  # the key must start the branch
+        ("rename-thing-to-other", ""),
+        ("abc-123/add-tax", ""),  # Jira keys are upper case
+        ("", ""),
+    ],
+)
+def test_issue_key_comes_from_the_front_of_the_branch(branch, expected):
+    assert review.issue_key_of(branch) == expected
+
+
+def test_a_merge_request_without_an_issue_key_still_has_a_storage_key():
+    assert mr(branch="rename-thing", iid=9).issue_key == ""
+    assert mr(branch="rename-thing", iid=9).key == "my-group-my-app-9"
+
+
+@pytest.mark.parametrize(
+    "author,expected",
+    [
+        ({"username": "renovate-bot"}, True),
+        ({"username": "dependabot"}, True),
+        ({"username": "someone", "bot": True}, True),
+        ({"username": "sato_k"}, False),
+        ({}, False),
+    ],
+)
+def test_a_dependency_bots_merge_request_is_not_a_review_of_yours(author, expected):
+    assert review.is_bot(author) is expected
+
+
+# ---- config ----
+
+def test_review_board_is_off_without_a_gitlab_section():
+    assert board.GitLabConfig.parse(None) is None
+    assert board.GitLabConfig.parse({}) is None
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        {"projects": ["g/p"], "author_id": 7},  # no host
+        {"host": "h", "author_id": 7},  # no projects
+        {"host": "h", "projects": ["g/p"]},  # no author id
+        {"host": "h", "projects": ["g/p"], "author_id": "nope"},
+        {"host": "h", "projects": [], "author_id": 7},
+    ],
+)
+def test_a_half_filled_gitlab_section_is_not_a_configuration(raw):
+    assert board.GitLabConfig.parse(raw) is None
+
+
+def test_a_complete_gitlab_section_builds_api_urls():
+    cfg = board.GitLabConfig.parse(
+        {"host": "gitlab.example.com/", "projects": ["g/p"], "author_id": 7, "scheme": "http"}
+    )
+    assert cfg is not None
+    assert cfg.projects == ("g/p",)
+    assert cfg.api("/users/7/events") == "http://gitlab.example.com/api/v4/users/7/events"
+
+
+def test_config_load_carries_the_gitlab_section(tmp_path, monkeypatch):
+    path = tmp_path / "config.toml"
+    path.write_text(
+        'site = "https://example.atlassian.net"\n'
+        'email = "you@example.com"\n'
+        'api_token = "t"\n'
+        "[gitlab]\n"
+        'host = "gitlab.example.com"\n'
+        'projects = ["my-group/my-app"]\n'
+        "author_id = 7\n"
+    )
+    cfg = board.Config.load(path)
+    assert cfg.gitlab is not None and cfg.gitlab.author_id == 7
+
+
+# ---- which threads count ----
+
+class FakeResponse:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def raise_for_status(self):
+        return None
+
+    def json(self):
+        return self.payload
+
+
+class FakeClient:
+    def __init__(self, payload):
+        self.payload = payload
+        self.calls = []
+
+    def get(self, url, params=None):
+        self.calls.append((url, params))
+        return FakeResponse(self.payload)
+
+
+def gitlab_with(payload) -> review.GitLab:
+    cfg = board.GitLabConfig("gitlab.example.com", ("my-group/my-app",), 7)
+    gl = review.GitLab.__new__(review.GitLab)
+    gl.cfg = cfg
+    gl.client = FakeClient(payload)
+    return gl
+
+
+def test_only_unresolved_human_discussions_are_threads():
+    gl = gitlab_with(
+        [
+            {  # resolved: nothing left to answer
+                "id": "aaaaaa11",
+                "notes": [{"body": "fix this", "resolvable": True, "resolved": True,
+                           "author": {"username": "sato_k", "id": 9}}],
+            },
+            {  # GitLab talking, not a person
+                "id": "bbbbbb22",
+                "notes": [{"body": "added 3 commits", "system": True,
+                           "author": {"username": "sato_k", "id": 9}}],
+            },
+            {  # open, with a place in the diff
+                "id": "cccccc33",
+                "notes": [
+                    {"body": "rounding is up here", "resolvable": True, "resolved": False,
+                     "author": {"username": "sato_k", "id": 9},
+                     "position": {"new_path": "src/tax.ts", "new_line": 48}},
+                    {"body": "could you confirm?", "resolvable": True, "resolved": False,
+                     "author": {"username": "tanaka_y", "id": 11}},
+                ],
+            },
+        ]
+    )
+    threads = gl.threads(mr())
+    assert [th.id for th in threads] == ["cccccc"]
+    only = threads[0]
+    # The last voice is who is waiting; the first is where the thread hangs.
+    assert only.author == "tanaka_y"
+    assert only.body == "could you confirm?"
+    assert only.where() == "src/tax.ts:48"
+    assert only.mine is False
+
+
+def test_a_thread_you_opened_is_marked_as_yours():
+    gl = gitlab_with(
+        [{"id": "dddddd44",
+          "notes": [{"body": "why?", "resolvable": True, "resolved": False,
+                     "author": {"username": "you", "id": 7}}]}]
+    )
+    assert gl.threads(mr())[0].mine is True
+
+
+def test_a_bots_automatic_notice_is_not_a_thread_to_answer():
+    """A schema-watcher posting "the schema changed" asks nothing of anyone."""
+    gl = gitlab_with(
+        [{"id": "ffffff66",
+          "notes": [{"body": "[automated] the schema changed",
+                     "author": {"username": "schema-bot", "id": 99}}]}]
+    )
+    assert gl.threads(mr()) == []
+
+
+def test_a_plain_comment_counts_as_open_though_it_can_never_be_resolved():
+    """GitLab omits `resolved` outside the diff; that absence is not agreement."""
+    gl = gitlab_with(
+        [{"id": "eeeeee55",
+          "notes": [{"body": "general note", "author": {"username": "sato_k", "id": 9}}]}]
+    )
+    threads = gl.threads(mr())
+    assert len(threads) == 1
+    assert threads[0].where() == ""
+
+
+# ---- which prompt ----
+
+THREADS = [
+    review.Thread(id="9f3c1a", author="sato_k", body="rounding is up here",
+                  path="src/tax.ts", line=48),
+    review.Thread(id="2b7e04", author="tanaka_y", body="one tax rate only"),
+]
+
+
+def test_your_own_merge_request_asks_for_draft_answers():
+    text = review.prompt_for(mr(mine=True), THREADS)
+    assert "回答案" in text
+    assert "指摘に相手がどう答えたか" not in text
+    assert "投稿はしないでください" in text
+
+
+def test_someone_elses_merge_request_asks_what_became_of_your_points():
+    text = review.prompt_for(mr(mine=False, author="sato_k"), THREADS)
+    assert "sato_k さんの MR" in text
+    assert "指摘に相手がどう答えたか" in text
+    assert "glab mr diff 412 -R my-group/my-app" in text
+
+
+def test_the_prompt_carries_the_threads_and_where_to_write():
+    text = review.prompt_for(mr(), THREADS)
+    assert "スレッド 9f3c1a / sato_k (src/tax.ts:48)" in text
+    assert "  > rounding is up here" in text
+    assert "スレッド 2b7e04 / tanaka_y\n" in text  # no location, no parentheses
+    assert str(mr().review_path) in text
+    assert mr().url in text
+
+
+def test_a_long_comment_is_cut_so_one_thread_cannot_fill_the_prompt():
+    long_thread = review.Thread(id="x", author="a", body="\n".join(f"line {i}" for i in range(40)))
+    text = review.prompt_for(mr(), [long_thread])
+    assert "line 11" in text
+    assert "line 12" not in text
+
+
+# ---- which session ----
+
+def app_with(monkeypatch, *, sessions=None, temps=None, statuses=None, dirs=None) -> review.ReviewApp:
+    monkeypatch.setenv("GITLAB_TOKEN", "token")
+    monkeypatch.setattr(review, "load_sessions", lambda: sessions or {})
+    monkeypatch.setattr(review, "load_mr_sessions", lambda: temps or {})
+    monkeypatch.setattr(review, "agent_statuses", lambda: statuses)
+    cfg = board.Config(
+        site="https://example.atlassian.net", email="you@example.com", api_token="t", jql="jql",
+        project_dirs={"ABC": "~/repos/my-app"},
+        gitlab=board.GitLabConfig("gitlab.example.com", ("my-group/my-app",), 7, dirs=dirs or {}),
+    )
+    return review.ReviewApp(cfg)
+
+
+def test_a_row_uses_the_session_of_the_issue_its_branch_names(monkeypatch):
+    app = app_with(monkeypatch, sessions={"ABC-123": "w1:p1"}, statuses={"w1:p1": "idle"})
+    app.rows = [review.Row(mr(branch="ABC-123/slug"))]
+    app.annotate()
+    assert app.rows[0].pane == "w1:p1"
+    assert app.rows[0].temporary is False
+
+
+def test_a_recorded_pane_whose_agent_is_gone_is_not_a_session(monkeypatch):
+    app = app_with(monkeypatch, sessions={"ABC-123": "w1:p1"}, statuses={})
+    app.rows = [review.Row(mr(branch="ABC-123/slug"))]
+    app.annotate()
+    assert app.rows[0].pane == ""
+
+
+def test_a_throwaway_session_wins_over_the_issues_own(monkeypatch):
+    """A merge request asked about in a temp session keeps answering there.
+
+    Otherwise the second `enter` would send to the issue's session and the
+    reading would be split across two conversations.
+    """
+    app = app_with(
+        monkeypatch,
+        sessions={"ABC-123": "w1:p1"},
+        temps={"my-group-my-app-412": "w2:p1"},
+        statuses={"w1:p1": "idle", "w2:p1": "working"},
+    )
+    app.rows = [review.Row(mr(branch="ABC-123/slug"))]
+    app.annotate()
+    assert app.rows[0].pane == "w2:p1"
+    assert app.rows[0].temporary is True
+    assert app.rows[0].status == "working"
+
+
+def test_a_branch_without_an_issue_key_has_no_session_until_one_is_made(monkeypatch):
+    app = app_with(monkeypatch, sessions={"ABC-123": "w1:p1"}, statuses={"w1:p1": "idle"})
+    app.rows = [review.Row(mr(branch="rename-thing"))]
+    app.annotate()
+    assert app.rows[0].pane == ""
+
+
+def test_the_review_a_session_wrote_is_picked_up(monkeypatch, tmp_path):
+    app = app_with(monkeypatch, statuses={})
+    review.REVIEWS_DIR.mkdir(parents=True)
+    (review.REVIEWS_DIR / "my-group-my-app-412.md").write_text("## 要約\n2 点あります。\n")
+    app.rows = [review.Row(mr())]
+    app.annotate()
+    assert "2 点あります。" in app.rows[0].review
+
+
+def test_a_throwaway_session_opens_in_the_checkout_named_for_its_project(monkeypatch):
+    app = app_with(monkeypatch, statuses={}, dirs={"my-group/my-app": "~/repos/my-app"})
+    assert app.temp_dir(mr()).endswith("/repos/my-app")
+
+
+def test_an_unmapped_project_falls_back_to_the_home_directory(monkeypatch):
+    """Nothing else is a safer guess: a wrong checkout would have Claude read
+    another repository's code as if it were the one under review."""
+    app = app_with(monkeypatch, statuses={})
+    assert app.temp_dir(mr(project="other/thing")) == os.path.expanduser("~")
+
+
+# ---- what the token comes from ----
+
+def test_the_token_is_read_from_the_environment_only(monkeypatch):
+    monkeypatch.delenv("GITLAB_TOKEN", raising=False)
+    assert review.gitlab_token() == ""
+    monkeypatch.setenv("GITLAB_TOKEN", "  secret  ")
+    assert review.gitlab_token() == "secret"
+
+
+# ---- the cursor ----
+
+@pytest.fixture
+def ui(monkeypatch):
+    """A review board over three merge requests, with no herdr and no GitLab."""
+    app = app_with(monkeypatch, statuses={})
+    rows = [
+        review.Row(mr(iid=1, branch="ABC-1/a", title="first")),
+        review.Row(mr(iid=2, branch="ABC-2/b", title="second")),
+        review.Row(mr(iid=3, branch="rename", title="third", mine=False, author="sato_k")),
+    ]
+    app.rows = rows
+    monkeypatch.setattr(app, "load", app.populate)
+    monkeypatch.setattr(review.GitLab, "threads", lambda self, m: [])
+    return app
+
+
+async def settled(app, pilot):
+    for _ in range(50):
+        if isinstance(app.focused, review.RowView):
+            return app.focused
+        await pilot.pause(0.05)
+    raise AssertionError("no row ever took the cursor")
+
+
+@pytest.mark.asyncio
+async def test_the_cursor_starts_on_the_first_row(ui):
+    async with ui.run_test() as pilot:
+        view = await settled(ui, pilot)
+        assert view.row.mr.iid == 1
+
+
+@pytest.mark.asyncio
+async def test_the_arrows_move_between_merge_requests_not_into_one(ui):
+    """A row holds a scrollable body; `down` must step over it, not into it."""
+    async with ui.run_test() as pilot:
+        await settled(ui, pilot)
+        await pilot.press("down")
+        await pilot.pause()
+        assert ui.focused.row.mr.iid == 2
+        await pilot.press("down")
+        await pilot.pause()
+        assert ui.focused.row.mr.iid == 3
+        # The last row is the end of the line, not a wrap to the top.
+        await pilot.press("down")
+        await pilot.pause()
+        assert ui.focused.row.mr.iid == 3
+        await pilot.press("up")
+        await pilot.pause()
+        assert ui.focused.row.mr.iid == 2
+
+
+@pytest.mark.asyncio
+async def test_refreshing_keeps_the_cursor_on_the_same_merge_request(ui):
+    """Every row is rebuilt by a refresh; the keys that belong to a row would
+    have nowhere to go if the cursor were left on the destroyed one."""
+    async with ui.run_test() as pilot:
+        await settled(ui, pilot)
+        await pilot.press("down")
+        await pilot.pause()
+        assert ui.focused.row.mr.iid == 2
+        await pilot.press("r")
+        view = await settled(ui, pilot)
+        assert view.row.mr.iid == 2
+
+
+@pytest.mark.asyncio
+async def test_space_opens_and_closes_a_row(ui):
+    async with ui.run_test() as pilot:
+        view = await settled(ui, pilot)
+        assert view.row.expanded is False
+        await pilot.press("space")
+        await pilot.pause()
+        assert view.row.expanded is True
+        assert view.has_class("open")
+        await pilot.press("space")
+        await pilot.pause()
+        assert view.row.expanded is False
+        assert not view.has_class("open")
+
+
+@pytest.mark.asyncio
+async def test_a_settled_merge_request_opens_and_says_it_is_settled(ui):
+    """`space` always does something; a row that refuses it looks broken."""
+    ui.rows[0].mr.resolved = True
+    async with ui.run_test() as pilot:
+        view = await settled(ui, pilot)
+        await pilot.press("space")
+        await pilot.pause()
+        assert view.row.expanded is True
+        assert board.MESSAGES["review_settled"]["ja"] in view.reading().plain
+
+
+@pytest.mark.asyncio
+async def test_a_settled_merge_request_is_not_sent_to_a_session(ui, monkeypatch):
+    """There are no open threads to read, so `enter` has nothing to send."""
+    ui.rows[0].mr.resolved = True
+    asked: list[str] = []
+    monkeypatch.setattr(review.ReviewApp, "ask", lambda self, view: asked.append(view.row.mr.key))
+    async with ui.run_test() as pilot:
+        await settled(ui, pilot)
+        await pilot.press("enter")
+        await pilot.pause()
+        assert asked == []
+
+
+# ---- putting throwaway sessions away ----
+
+def closing_app(monkeypatch, rows, temps):
+    """A board whose `x` records what it asked herdr to do, instead of doing it."""
+    app = app_with(monkeypatch, temps=temps, statuses={})
+    app.rows = rows
+    calls: list[tuple[str, ...]] = []
+
+    def fake_herdr(*args):
+        calls.append(args)
+        return {"result": {"pane": {"tab_id": "w9:t1"}}}
+
+    monkeypatch.setattr(review, "herdr", fake_herdr)
+    monkeypatch.setattr(review, "update_map", lambda path, values=None, drop_keys=(): calls.append(("drop", *drop_keys)))
+    monkeypatch.setattr(app, "annotate", lambda: None)
+    monkeypatch.setattr(app, "populate", lambda: None)
+    monkeypatch.setattr(app, "notify", lambda *a, **k: None)
+    return app, calls
+
+
+def test_a_throwaway_session_is_closed_once_its_merge_request_is_settled(monkeypatch):
+    rows = [review.Row(mr(iid=412, resolved=True, mine=False))]
+    app, calls = closing_app(monkeypatch, rows, {"my-group-my-app-412": "w9:p1"})
+    app.action_close_temp()
+    assert ("pane", "get", "w9:p1") in calls
+    assert ("tab", "close", "w9:t1") in calls
+    assert ("drop", "my-group-my-app-412") in calls
+
+
+def test_a_throwaway_session_stays_while_its_merge_request_has_comments_open(monkeypatch):
+    rows = [review.Row(mr(iid=412, resolved=False, mine=False))]
+    app, calls = closing_app(monkeypatch, rows, {"my-group-my-app-412": "w9:p1"})
+    app.action_close_temp()
+    assert calls == []
+
+
+# ---- the badge means what the body shows ----
+
+def test_a_merge_request_whose_only_open_thread_is_a_bots_counts_as_settled(monkeypatch):
+    """GitLab calls a bot's report an unresolved discussion; the board does not.
+
+    Without this the row says 未解決, and opening it shows nothing at all.
+    """
+    app = app_with(monkeypatch, statuses={})
+    app.rows = [review.Row(mr(resolved=False))]
+    monkeypatch.setattr(review.GitLab, "threads", lambda self, m: [])
+    app.read_threads()
+    assert app.rows[0].mr.resolved is True
+    assert app.rows[0].threads == []
+
+
+def test_a_merge_request_with_a_human_thread_stays_unresolved(monkeypatch):
+    app = app_with(monkeypatch, statuses={})
+    app.rows = [review.Row(mr(resolved=False))]
+    thread = review.Thread(id="a1", author="sato_k", body="is this right?")
+    monkeypatch.setattr(review.GitLab, "threads", lambda self, m: [thread])
+    app.read_threads()
+    assert app.rows[0].mr.resolved is False
+    assert app.rows[0].threads == [thread]
+
+
+def test_a_merge_request_whose_threads_cannot_be_read_keeps_gitlabs_answer(monkeypatch):
+    def boom(self, m):
+        raise httpx.HTTPError("down")
+
+    app = app_with(monkeypatch, statuses={})
+    app.rows = [review.Row(mr(resolved=False))]
+    monkeypatch.setattr(review.GitLab, "threads", boom)
+    app.read_threads()
+    assert app.rows[0].mr.resolved is False
+
+
+# ---- the column headings ----
+
+def test_every_column_heading_fits_the_column_it_names():
+    """A heading wider than its column pushes every column after it out of line."""
+    from rich.cells import cell_len
+
+    for name, width in review.COLUMNS.items():
+        for lang in ("en", "ja"):
+            label = board.MESSAGES[f"col_{name}"][lang]
+            # `pad` always leaves one space, so a label may fill width - 1.
+            assert cell_len(label) < width, f"{lang} col_{name} is too wide"
+
+
+def test_the_heading_line_lines_up_with_a_row():
+    """The heading's title starts in the same screen column as a row's title."""
+    from rich.cells import cell_len
+
+    head = review.column_header().plain
+    view = review.RowView(review.Row(mr(iid=412, branch="ABC-123/x", title="unique-title")))
+    row = view.render_head().plain
+    before_head = cell_len(head[: head.index(board.MESSAGES["col_title"]["ja"])])
+    before_row = cell_len(row[: row.index("unique-title")])
+    assert before_head == before_row
+
+
+# ---- whose turn it is ----
+
+def discussion(*authors):
+    """One discussion whose notes were written by these users, in order."""
+    return [{"id": "d1", "notes": [{"body": f"note {i}", "resolvable": True, "resolved": False,
+                                    "author": {"username": name, "id": uid}}
+                                   for i, (name, uid) in enumerate(authors)]}]
+
+
+def test_a_thread_waits_on_you_when_someone_else_wrote_last():
+    gl = gitlab_with(discussion(("you", 7), ("sato_k", 9)))
+    assert gl.threads(mr())[0].waiting_on_me is True
+
+
+def test_a_thread_waits_on_them_when_you_wrote_last():
+    gl = gitlab_with(discussion(("sato_k", 9), ("you", 7)))
+    assert gl.threads(mr())[0].waiting_on_me is False
+
+
+@pytest.mark.parametrize(
+    "waiting,expected",
+    [
+        ([True, False], "state_yours"),
+        ([False, False], "state_theirs"),
+        ([True, True], "state_yours"),
+    ],
+)
+def test_a_row_is_yours_when_any_of_its_threads_waits_on_you(waiting, expected):
+    row = review.Row(mr(resolved=False))
+    row.threads = [review.Thread(id=str(i), author="a", body="b", waiting_on_me=w)
+                   for i, w in enumerate(waiting)]
+    head = review.RowView(row).render_head().plain
+    assert board.MESSAGES[expected]["ja"] in head
+
+
+def test_a_settled_row_says_so_however_its_threads_read():
+    row = review.Row(mr(resolved=True))
+    head = review.RowView(row).render_head().plain
+    assert board.MESSAGES["state_settled"]["ja"] in head
+
+
+# ---- how the reading is shown ----
+
+def test_claudes_reading_is_rendered_as_markdown():
+    """Claude writes Markdown; shown as plain text it reads as noise."""
+    from rich.markdown import Markdown
+
+    row = review.Row(mr())
+    row.review = "# heading\n\n- a point"
+    assert isinstance(review.RowView(row).reading(), Markdown)
+
+
+def test_a_row_with_no_reading_says_why_in_plain_text():
+    row = review.Row(mr(resolved=False))
+    assert board.MESSAGES["review_absent"]["ja"] in review.RowView(row).reading().plain
