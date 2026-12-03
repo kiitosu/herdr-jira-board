@@ -8,6 +8,15 @@ session for any card — with live session status badges on the board.
 
 ![demo](demo/demo.gif)
 
+The board top left, its companion session top right, the review board
+across the bottom — one herdr tab. The companion is a Claude session that
+reads the board and the sessions it started, so you can ask how an issue is
+going without opening each one. The review board lists the merge requests you
+wrote and the ones you commented on, opens them into their unresolved threads,
+and hands a thread to the session that already has the work.
+
+![the board, the companion session and the review board](demo/screen.png)
+
 ## Features
 
 - Issues fetched by JQL, shown in three status-category columns
