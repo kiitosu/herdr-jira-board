@@ -22,7 +22,8 @@ TRUST_SCREEN = (
     " ❯ No, exit\n"
     "   Yes, I trust this folder\n"
 )
-READY_SCREEN = " ❯ \n  forcia@host:~$\n"
+# A pane with no question up: Claude's empty prompt over a plain shell line.
+READY_SCREEN = " ❯ \n  user@example:~$\n"
 
 
 class FakeHerdr:
