@@ -113,6 +113,7 @@ class Thread:
     # emoji per comment and nowhere else, so reading them needs the ids.
     note_ids: tuple[int, ...] = ()
     thumbs: int = 0  # 👍 across those comments
+    updated_at: str = ""  # when its last comment was written, as GitLab says it
 
     def where(self) -> str:
         if not self.path:
@@ -134,6 +135,7 @@ class MergeRequest:
     resolved: bool
     mine: bool
     upvotes: int = 0  # 👍 on the merge request itself
+    updated_at: str = ""  # when the merge request last moved
 
     @property
     def key(self) -> str:
@@ -279,6 +281,7 @@ class GitLab:
                     note_ids=tuple(
                         n["id"] for n in real if isinstance(n.get("id"), int)
                     ),
+                    updated_at=str(last.get("created_at") or ""),
                 )
             )
         return out
@@ -322,6 +325,7 @@ class GitLab:
             notes=int(raw.get("user_notes_count") or 0),
             # In the list response already, so the badge costs no request.
             upvotes=int(raw.get("upvotes") or 0),
+            updated_at=str(raw.get("updated_at") or ""),
             # GitLab answers this per merge request, so the list costs one call
             # whether it holds five merge requests or fifty.
             resolved=bool(raw.get("blocking_discussions_resolved", True)),
@@ -403,6 +407,33 @@ def temp_label(mr: MergeRequest) -> str:
     return f"mr-!{mr.iid}"
 
 
+def age(iso: str) -> str:
+    """How long ago a time was, in words: `3日前`.
+
+    A board is read to see who is waiting and for how long, so the age is
+    worth more than the clock time it is taken from. Empty when GitLab gave
+    no time, or gave one that will not parse — a row says nothing rather
+    than a wrong number.
+    """
+    if not iso:
+        return ""
+    try:
+        when = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    seconds = (datetime.now(timezone.utc) - when).total_seconds()
+    minutes = int(max(seconds, 0) // 60)
+    if minutes < 60:
+        return t("age_minutes", n=minutes)
+    if minutes < 60 * 24:
+        return t("age_hours", n=minutes // 60)
+    # Older than three months is still "99日前": the column is for telling
+    # last week from last month, and a wider one would crowd the title.
+    return t("age_days", n=min(minutes // (60 * 24), 99))
+
+
 def pad(text: str, width: int) -> str:
     """Left-align in `width` terminal columns, counting a wide glyph as two.
 
@@ -413,10 +444,12 @@ def pad(text: str, width: int) -> str:
     return text + " " * max(1, width - cell_len(text))
 
 
-# Column widths: the marker, then merge request, issue, state, notes, thumbs
-# up, session. The title takes whatever is left, so it has no width of its own.
+# Column widths: the marker, then merge request, issue, state, how long since
+# it moved, notes, thumbs up, session. The title takes whatever is left, so it
+# has no width of its own.
 MARKER_WIDTH = 2
-COLUMNS = {"mr": 7, "issue": 15, "state": 11, "notes": 5, "thumbs": 5, "session": 11}
+COLUMNS = {"mr": 7, "issue": 15, "state": 11, "updated": 9,
+           "notes": 5, "thumbs": 5, "session": 11}
 
 
 def thumbs_label(count: int) -> str:
@@ -524,6 +557,7 @@ class ThreadView(Line):
         text.append(pad(t("state_yours") if th.waiting_on_me else t("state_theirs"),
                         COLUMNS["state"]),
                     style="yellow" if th.waiting_on_me else "cyan")
+        text.append(pad(age(th.updated_at), COLUMNS["updated"]), style="dim")
         text.append(pad(th.author, 16), style="cyan" if th.mine else "yellow")
         text.append(pad(thumbs_label(th.thumbs), COLUMNS["thumbs"]), style="green")
         if where := th.where():
@@ -599,6 +633,7 @@ class RowView(Line):
             text.append(pad(t("state_yours"), COLUMNS["state"]), style="yellow")
         else:
             text.append(pad(t("state_theirs"), COLUMNS["state"]), style="cyan")
+        text.append(pad(age(mr.updated_at), COLUMNS["updated"]), style="dim")
         text.append(pad(f"{mr.notes}", COLUMNS["notes"]), style="dim")
         text.append(pad(thumbs_label(mr.upvotes), COLUMNS["thumbs"]), style="green")
         text.append(pad(self.session_label(), COLUMNS["session"]), style=self.session_style())

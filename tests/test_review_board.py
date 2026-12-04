@@ -844,3 +844,72 @@ def test_someone_elses_merge_request_with_none_of_your_threads_reads_settled():
     row.mr.resolved = not row.threads
     head = review.RowView(row).render_head().plain
     assert board.MESSAGES["state_settled"]["ja"] in head
+
+
+# ---- how long since it moved ----
+
+def ago(**kwargs):
+    """An ISO time that many units before now, as GitLab writes them."""
+    from datetime import datetime, timedelta, timezone
+    return (datetime.now(timezone.utc) - timedelta(**kwargs)).isoformat()
+
+
+@pytest.mark.parametrize(
+    "delta,expected",
+    [
+        ({"seconds": 10}, "0分前"),
+        ({"minutes": 45}, "45分前"),
+        ({"minutes": 59}, "59分前"),
+        ({"hours": 1}, "1時間前"),
+        ({"hours": 23}, "23時間前"),
+        ({"days": 1}, "1日前"),
+        ({"days": 9}, "9日前"),
+        ({"days": 400}, "99日前"),  # capped, so the column cannot overrun
+    ],
+)
+def test_age_reads_as_how_long_ago(delta, expected):
+    assert review.age(ago(**delta)) == expected
+
+
+def test_a_time_in_the_future_is_not_negative():
+    """Clock skew between GitLab and here must not print `-3分前`."""
+    from datetime import datetime, timedelta, timezone
+    ahead = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
+    assert review.age(ahead) == "0分前"
+
+
+@pytest.mark.parametrize("value", ["", "not a time", "2026-13-45"])
+def test_an_unreadable_time_shows_nothing(value):
+    """A row says nothing rather than a wrong number."""
+    assert review.age(value) == ""
+
+
+def test_gitlabs_own_format_parses():
+    """GitLab writes `2026-12-04T13:31:08.494+09:00`."""
+    assert review.age("2020-01-01T00:00:00.000+09:00") == "99日前"
+
+
+def test_a_merge_request_shows_how_long_since_it_moved():
+    head = review.RowView(review.Row(mr(updated_at=ago(days=3)))).render_head().plain
+    assert "3日前" in head
+
+
+def test_a_thread_shows_when_its_last_comment_was_written():
+    thread = review.Thread(id="eeeeee", author="sato_k", body="why?",
+                           updated_at=ago(hours=2))
+    assert "2時間前" in review.ThreadView(mr(), thread).render_head().plain
+
+
+def test_the_last_comment_is_what_dates_a_thread():
+    gl = gitlab_with(
+        [{"id": "aaaaaa11",
+          "notes": [
+              {"id": 1, "body": "why?", "resolvable": True, "resolved": False,
+               "created_at": "2026-11-01T10:00:00.000+09:00",
+               "author": {"username": "sato_k", "id": 9}},
+              {"id": 2, "body": "because", "resolvable": True, "resolved": False,
+               "created_at": "2026-12-01T10:00:00.000+09:00",
+               "author": {"username": "you", "id": 7}},
+          ]}]
+    )
+    assert gl.threads(mr())[0].updated_at == "2026-12-01T10:00:00.000+09:00"
