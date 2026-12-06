@@ -873,7 +873,15 @@ class ReviewApp(App):
             self.cursor = event.widget.key
 
     def action_open_browser(self) -> None:
-        """Open the merge request, from its own row or from one of its threads."""
+        """Open what the cursor is on: the thread itself, or the merge request."""
+        line = self.current
+        if isinstance(line, ThreadView) and line.thread.note_ids:
+            # GitLab hangs a discussion off its first comment, so this lands on
+            # the thread you are reading rather than the top of a merge request
+            # with fifty of them. A thread whose comment ids never arrived
+            # falls through to the merge request, which is where it was before.
+            open_url(f"{line.mr.url}#note_{line.thread.note_ids[0]}")
+            return
         if view := self.current_row:
             open_url(view.row.mr.url)
 
