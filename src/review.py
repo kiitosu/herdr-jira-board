@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
+from concurrent.futures import ThreadPoolExecutor
 from rich.cells import cell_len
 from rich.markdown import Markdown
 from rich.console import RenderableType
@@ -35,6 +36,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical, VerticalScroll
 from textual.widgets import Footer, Header, Static
+from textual.worker import Worker, WorkerState
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -57,6 +59,18 @@ from board import (  # noqa: E402
     update_map,
 )
 
+# How many requests the board has in the air at once. The reads are a
+# round trip each and almost no work at either end, so the board waits on
+# the network rather than on GitLab: a dozen at once is polite and a lot
+# faster than one at a time.
+AT_ONCE = 8
+
+# One turn of the circle, a frame per tick. Braille rather than an ASCII
+# wheel: it is one cell wide in every terminal, so the line beside it does
+# not jitter as the circle turns.
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+SPINNER_TICK = 0.1
+
 REVIEWS_DIR = STATE_DIR / "reviews"
 MR_SESSIONS_PATH = STATE_DIR / "mr_sessions.json"
 
@@ -67,6 +81,19 @@ ISSUE_KEY_RE = re.compile(r"^([A-Z][A-Z0-9]+-\d+)(?:[/_-]|$)")
 # An unresolved thread is one whose notes nobody has resolved. GitLab reports
 # that per note, so a discussion counts as open when any of its real notes is.
 HTTP_TIMEOUT = 20.0
+
+
+def in_parallel(work, items: list) -> None:
+    """Run `work` over `items` at once, and wait for all of them.
+
+    Off the UI thread already — this runs inside a worker — so the pool is
+    made and dropped per call rather than kept: a board is read every few
+    minutes at most, and an idle pool would outlive every read.
+    """
+    if not items:
+        return
+    with ThreadPoolExecutor(max_workers=min(AT_ONCE, len(items))) as pool:
+        list(pool.map(work, items))
 
 
 def issue_key_of(branch: str) -> str:
@@ -112,7 +139,9 @@ class Thread:
     # The comments this thread is made of. Kept because GitLab serves award
     # emoji per comment and nowhere else, so reading them needs the ids.
     note_ids: tuple[int, ...] = ()
-    thumbs: int = 0  # 👍 across those comments
+    # None until the thread has been opened and its 👍 counted: counting
+    # costs a request per comment, and a closed thread shows no count.
+    thumbs: int | None = None
     updated_at: str = ""  # when its last comment was written, as GitLab says it
 
     def where(self) -> str:
@@ -291,9 +320,10 @@ class GitLab:
 
         This GitLab serves award emoji per comment and nowhere else: not on
         the discussions list, and not on GraphQL's Note either. So it is one
-        request per comment — of the unresolved threads only, which is a
-        handful. A comment that will not answer is read as nothing rather
-        than losing the whole count.
+        request per comment, and the board only pays it for a merge request
+        somebody has opened — a thread nobody opened shows no count, so
+        counting it at every refresh bought nothing. A comment that will not
+        answer is read as nothing rather than losing the whole count.
         """
         total = 0
         for note_id in thread.note_ids:
@@ -452,8 +482,8 @@ COLUMNS = {"mr": 7, "issue": 15, "state": 11, "updated": 9,
            "notes": 5, "thumbs": 5, "session": 11}
 
 
-def thumbs_label(count: int) -> str:
-    """`👍 2`, or nothing at all when nobody has given one."""
+def thumbs_label(count: int | None) -> str:
+    """`👍 2`, or nothing at all when nobody has given one or none is known."""
     return f"👍 {count}" if count else ""
 
 
@@ -685,6 +715,9 @@ class ReviewApp(App):
     Line .body-text {{ height: auto; }}
     Line .body-review {{ height: auto; margin: 1 0 0 0; }}
     ThreadView {{ padding: 0; }}
+    /* A line of its own above the board, so the rows do not move when the
+       circle appears and the board keeps its full height either way. */
+    #spinner {{ height: 1; padding: 0 1; color: $accent; }}
     .section {{ color: $accent; margin: 1 0 0 0; }}
     .columns {{ color: $text-muted; }}
     """
@@ -711,13 +744,17 @@ class ReviewApp(App):
         self.rows: list[Row] = []
         self.asking: set[str] = set()  # merge requests a worker is busy with
         self.cursor = ""  # the merge request the keys act on
+        self.frame = 0  # which turn of the spinner is on screen
 
     def compose(self) -> ComposeResult:
         yield Header()
+        yield Static("", id="spinner")
         yield VerticalScroll(id="rows")
         yield Footer()
 
     def on_ready(self) -> None:
+        # Paused until a read starts, so an idle board costs no ticks.
+        self.spinner = self.set_interval(SPINNER_TICK, self.turn_spinner, pause=True)
         # Not `on_mount`: the screen settles its own focus after that, and with
         # `AUTO_FOCUS = None` that means clearing it. Loading here puts the
         # cursor on a row for good, instead of leaving the board deaf to every
@@ -750,22 +787,47 @@ class ReviewApp(App):
         self.annotate()
         self.call_from_thread(self.populate)
 
+    def on_worker_state_changed(self, event: Worker.StateChanged) -> None:
+        """Turn the circle while the board is being read.
+
+        Tied to the worker rather than to `load()` itself: a read that raises
+        partway, or one `r` cancels, would otherwise leave the circle turning
+        for good. Every end of the worker stops it, however it ended.
+        """
+        if event.worker.group != "load":
+            return
+        if event.state is WorkerState.RUNNING:
+            self.frame = 0
+            self.turn_spinner()
+            self.spinner.resume()
+        else:
+            self.spinner.pause()
+            self.query_one("#spinner", Static).update("")
+
+    def turn_spinner(self) -> None:
+        """Show the next frame, beside the word for what is taking the time."""
+        frame = SPINNER[self.frame % len(SPINNER)]
+        self.frame += 1
+        self.query_one("#spinner", Static).update(f"{frame} {t('updating')}")
+
     def read_threads(self) -> None:
         """Settle every row's threads, so the badge and the body agree.
 
         GitLab's own `blocking_discussions_resolved` counts a bot's report as
         a discussion waiting on an answer, and the board does not: a row could
         say 未解決 and then open with nothing in it. One call per merge request
-        (about two seconds for ten) buys a badge that means what it shows.
+        buys a badge that means what it shows, and the calls go out together
+        so ten of them cost about what one does.
         """
-        for row in self.rows:
-            try:
-                row.threads = self.gitlab.threads(row.mr)
-            except httpx.HTTPError:
-                continue  # leave GitLab's own answer standing for this one
-            row.mr.resolved = not row.threads
-            for thread in row.threads:
-                thread.thumbs = self.gitlab.thumbs(row.mr, thread)
+        in_parallel(self.read_one_rows_threads, self.rows)
+
+    def read_one_rows_threads(self, row: Row) -> None:
+        """Settle one row's threads. Runs beside the other rows'."""
+        try:
+            row.threads = self.gitlab.threads(row.mr)
+        except httpx.HTTPError:
+            return  # leave GitLab's own answer standing for this one
+        row.mr.resolved = not row.threads
 
     def annotate(self) -> None:
         """Fill in each row's session and whatever the session already wrote."""
@@ -871,6 +933,35 @@ class ReviewApp(App):
     def action_toggle(self) -> None:
         if line := self.current:
             line.toggle()
+            # The 👍 of a thread are only on screen once its merge request
+            # is open, so they are counted here rather than at every
+            # refresh: that is a request per comment the board was paying
+            # for rows nobody had opened.
+            if isinstance(line, RowView) and line.row.expanded:
+                self.count_thumbs(line.row)
+
+    @work(thread=True)
+    def count_thumbs(self, row: Row) -> None:
+        """Count a row's 👍, once, off the UI thread.
+
+        Counted once per read of the board: closing a row and opening it
+        again shows what was counted the first time, rather than paying for
+        it twice. A refresh builds new threads, so it counts afresh.
+        """
+        todo = [t for t in row.threads if t.thumbs is None]
+        in_parallel(lambda thread: self.count_one_thread(row, thread), todo)
+        if todo:
+            self.call_from_thread(self.show_thumbs, row)
+
+    def count_one_thread(self, row: Row, thread: Thread) -> None:
+        thread.thumbs = self.gitlab.thumbs(row.mr, thread)
+
+    def show_thumbs(self, row: Row) -> None:
+        """Put the counts on screen, if the row is still there to show them."""
+        for view in self.query(RowView):
+            if view.row is row:
+                view.refresh_row()
+                return
 
     def threads_of(self, row: Row) -> list[Thread]:
         try:

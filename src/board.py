@@ -105,6 +105,7 @@ MESSAGES: dict[str, dict[str, str]] = {
     "cancel_or_unfocus": {"en": "Cancel move / unfocus", "ja": "移動取消 / 選択解除"},
     "cancel": {"en": "Cancel", "ja": "キャンセル"},
     "refresh": {"en": "Refresh", "ja": "更新"},
+    "updating": {"en": "Updating…", "ja": "更新中"},
     "confirm_or_launch": {"en": "Confirm / launch Claude", "ja": "確定 / Claude起動"},
     "open_browser": {"en": "Open in browser", "ja": "ブラウザで開く"},
     "next_card": {"en": "Next card", "ja": "次のカード"},

@@ -397,8 +397,9 @@ last comment. Anything older than 99 days still reads `99d ago`.
 
 The `👍` column is read, never given: a merge request shows its own thumbs up,
 a thread the ones its comments carry. GitLab serves award emoji per comment
-and nowhere else, so the board asks once per comment of the threads it shows —
-the unresolved ones only.
+and nowhere else, so a thread's count costs one request per comment. The board
+pays that only for a merge request you open, and the counts appear a moment
+after it does — a thread nobody opened is not on screen to show one.
 
 - `space` opens a merge request: its unresolved threads, each a row of its own,
   closed. `space` on one of those opens the comment itself and what Claude
