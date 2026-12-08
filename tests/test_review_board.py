@@ -844,3 +844,114 @@ def test_someone_elses_merge_request_with_none_of_your_threads_reads_settled():
     row.mr.resolved = not row.threads
     head = review.RowView(row).render_head().plain
     assert board.MESSAGES["state_settled"]["ja"] in head
+
+
+# ---- what a read of the board costs ----
+
+ONE_OPEN_THREAD = [
+    {"id": "ffffff66",
+     "notes": [
+         {"id": 11, "body": "why?", "resolvable": True, "resolved": False,
+          "author": {"username": "sato_k", "id": 9}},
+         {"id": 12, "body": "because", "resolvable": True, "resolved": False,
+          "author": {"username": "you", "id": 7}},
+     ]}
+]
+
+
+def board_over_one_thread(monkeypatch):
+    """A board of one merge request carrying one unresolved thread."""
+    app = app_with(monkeypatch, statuses={})
+    app.gitlab = gitlab_routed({
+        "/discussions": ONE_OPEN_THREAD,
+        "/notes/11/award_emoji": [{"name": "thumbsup"}],
+        "/notes/12/award_emoji": [{"name": "thumbsup"}, {"name": "rocket"}],
+    })
+    app.rows = [review.Row(mr(iid=412))]
+    return app
+
+
+def awards_asked(app) -> list:
+    return [url for url in app.gitlab.client.calls if "award_emoji" in url]
+
+
+def test_reading_the_board_asks_for_no_award_emoji(monkeypatch):
+    """The count is only on screen once a row is opened, so a read skips it."""
+    app = board_over_one_thread(monkeypatch)
+    app.read_threads()
+    assert len(app.rows[0].threads) == 1
+    assert app.rows[0].threads[0].thumbs is None
+    assert awards_asked(app) == []
+
+
+def test_an_uncounted_thread_shows_no_number_rather_than_zero():
+    """`👍 0` would say nobody gave one; nothing says nobody has looked."""
+    thread = review.Thread(id="a1", author="sato_k", body="why?")
+    assert review.thumbs_label(thread.thumbs) == ""
+
+
+def test_the_rows_are_read_at_once_not_one_after_another(monkeypatch):
+    """Three rows read in turn would never let all three meet at the barrier."""
+    import threading
+
+    barrier = threading.Barrier(3, timeout=5)
+    app = app_with(monkeypatch, statuses={})
+    app.rows = [review.Row(mr(iid=i)) for i in (1, 2, 3)]
+    monkeypatch.setattr(review.GitLab, "threads", lambda self, m: barrier.wait() and [])
+    app.read_threads()  # raises BrokenBarrierError if the reads do not overlap
+
+
+def test_a_row_that_fails_does_not_take_the_others_down(monkeypatch):
+    """One merge request GitLab will not answer for is not the whole board."""
+    app = app_with(monkeypatch, statuses={})
+    app.rows = [review.Row(mr(iid=1)), review.Row(mr(iid=2))]
+
+    def answer_only_the_second(self, m):
+        if m.iid == 1:
+            raise httpx.HTTPError("down")
+        return [review.Thread(id="b2", author="sato_k", body="why?")]
+
+    monkeypatch.setattr(review.GitLab, "threads", answer_only_the_second)
+    app.read_threads()
+    assert app.rows[0].threads == []
+    assert len(app.rows[1].threads) == 1
+
+
+@pytest.mark.asyncio
+async def test_opening_a_merge_request_counts_its_thumbs(monkeypatch):
+    """The count the board skipped at the read is paid for here instead."""
+    app = board_over_one_thread(monkeypatch)
+    app.read_threads()
+    monkeypatch.setattr(app, "load", app.populate)
+    async with app.run_test() as pilot:
+        await settled(app, pilot)
+        await pilot.press("space")
+        for _ in range(50):
+            if app.rows[0].threads[0].thumbs is not None:
+                break
+            await pilot.pause(0.05)
+        else:
+            raise AssertionError("the thumbs were never counted")
+        assert app.rows[0].threads[0].thumbs == 2  # one per comment, rocket aside
+        assert len(awards_asked(app)) == 2
+
+
+@pytest.mark.asyncio
+async def test_closing_and_opening_a_row_again_counts_nothing_twice(monkeypatch):
+    """A second open shows what the first one counted, and costs no request."""
+    app = board_over_one_thread(monkeypatch)
+    app.read_threads()
+    monkeypatch.setattr(app, "load", app.populate)
+    async with app.run_test() as pilot:
+        await settled(app, pilot)
+        await pilot.press("space")
+        for _ in range(50):
+            if app.rows[0].threads[0].thumbs is not None:
+                break
+            await pilot.pause(0.05)
+        asked = len(awards_asked(app))
+        await pilot.press("space")  # closed
+        await pilot.press("space")  # open again
+        await pilot.pause(0.2)
+        assert len(awards_asked(app)) == asked
+        assert app.rows[0].threads[0].thumbs == 2
