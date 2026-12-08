@@ -1012,3 +1012,62 @@ async def test_the_circle_shows_while_a_read_runs_and_is_gone_when_it_ends(monke
             await pilot.pause(0.05)
         raise AssertionError("the circle kept turning after the read ended")
 
+
+# ---- what `o` opens ----
+
+@pytest.fixture
+def ui_thread(monkeypatch):
+    """A review board over one merge request that has an open thread."""
+    app = app_with(monkeypatch, statuses={})
+    row = review.Row(mr(iid=9, branch="ABC-9/a", title="only"))
+    row.threads = [review.Thread(id="abc123", author="sato_k", body="why?",
+                                 note_ids=(77, 78))]
+    app.rows = [row]
+    monkeypatch.setattr(app, "load", app.populate)
+    monkeypatch.setattr(review.GitLab, "threads", lambda self, m: [])
+    return app
+
+
+@pytest.mark.asyncio
+async def test_o_on_a_thread_opens_that_thread(ui_thread, monkeypatch):
+    """The top of a merge request with fifty threads is not where you were."""
+    opened = []
+    monkeypatch.setattr(review, "open_url", lambda url: opened.append(url))
+    async with ui_thread.run_test() as pilot:
+        await settled(ui_thread, pilot)
+        await pilot.press("space")
+        await pilot.pause()
+        await pilot.press("down")
+        await pilot.pause()
+        assert isinstance(ui_thread.focused, review.ThreadView)
+        await pilot.press("o")
+        await pilot.pause()
+    assert opened == [mr().url + "#note_77"]
+
+
+@pytest.mark.asyncio
+async def test_o_on_a_merge_request_still_opens_the_merge_request(ui_thread, monkeypatch):
+    opened = []
+    monkeypatch.setattr(review, "open_url", lambda url: opened.append(url))
+    async with ui_thread.run_test() as pilot:
+        await settled(ui_thread, pilot)
+        await pilot.press("o")
+        await pilot.pause()
+    assert opened == [mr().url]
+
+
+@pytest.mark.asyncio
+async def test_a_thread_without_comment_ids_opens_the_merge_request(ui_thread, monkeypatch):
+    """Nothing to anchor on is no reason to open nothing."""
+    ui_thread.rows[0].threads[0].note_ids = ()
+    opened = []
+    monkeypatch.setattr(review, "open_url", lambda url: opened.append(url))
+    async with ui_thread.run_test() as pilot:
+        await settled(ui_thread, pilot)
+        await pilot.press("space")
+        await pilot.pause()
+        await pilot.press("down")
+        await pilot.pause()
+        await pilot.press("o")
+        await pilot.pause()
+    assert opened == [mr().url]

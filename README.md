@@ -410,7 +410,8 @@ after it does — a thread nobody opened is not on screen to show one.
   the merge request is someone else's — a throwaway session is started in a tab
   called `mr-!<number>`, recorded separately from the issue sessions
 - `x` closes throwaway sessions whose merge request has nothing open left
-- `o` opens the merge request in a browser, `r` fetches again
+- `o` opens a browser on what the cursor is on — the thread itself from a
+  thread's row, the merge request from its own — and `r` fetches again
 
 The board itself calls no model: it collects, shows, and hands over. Claude
 reads and writes; you decide and post.
