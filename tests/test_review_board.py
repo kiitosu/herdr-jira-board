@@ -955,3 +955,60 @@ async def test_closing_and_opening_a_row_again_counts_nothing_twice(monkeypatch)
         await pilot.pause(0.2)
         assert len(awards_asked(app)) == asked
         assert app.rows[0].threads[0].thumbs == 2
+
+
+# ---- the loading circle ----
+
+def spinner_text(app) -> str:
+    """What the line above the board says right now."""
+    return str(app.query_one("#spinner", review.Static).render())
+
+
+@pytest.mark.asyncio
+async def test_the_circle_turns_and_names_what_is_taking_the_time(ui):
+    """A still circle reads as a frozen board, so each tick must move it."""
+    async with ui.run_test() as pilot:
+        await settled(ui, pilot)
+        seen = []
+        for _ in range(len(review.SPINNER)):
+            ui.turn_spinner()
+            await pilot.pause()
+            seen.append(spinner_text(ui))
+        assert all(text.endswith(" 更新中") for text in seen)
+        assert len({text[0] for text in seen}) == len(review.SPINNER)
+
+
+@pytest.mark.asyncio
+async def test_the_circle_comes_back_round_rather_than_running_off_the_end(ui):
+    """The frame counter only ever climbs, so the frames have to wrap."""
+    async with ui.run_test() as pilot:
+        await settled(ui, pilot)
+        ui.frame = len(review.SPINNER) * 3
+        ui.turn_spinner()
+        await pilot.pause()
+        assert spinner_text(ui)[0] == review.SPINNER[0]
+
+
+@pytest.mark.asyncio
+async def test_the_circle_shows_while_a_read_runs_and_is_gone_when_it_ends(monkeypatch):
+    """The whole point: the board says it is working, then stops saying so."""
+    import threading
+
+    gate = threading.Event()
+    app = app_with(monkeypatch, statuses={})
+    monkeypatch.setattr(review.GitLab, "mine", lambda self, p: gate.wait(5) and [])
+    monkeypatch.setattr(review.GitLab, "commented", lambda self, p, m: [])
+    async with app.run_test() as pilot:
+        for _ in range(50):
+            if spinner_text(app):
+                break
+            await pilot.pause(0.05)
+        else:
+            raise AssertionError("the circle never appeared while the read ran")
+        gate.set()
+        for _ in range(60):
+            if not spinner_text(app):
+                return
+            await pilot.pause(0.05)
+        raise AssertionError("the circle kept turning after the read ended")
+

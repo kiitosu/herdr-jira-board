@@ -36,6 +36,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical, VerticalScroll
 from textual.widgets import Footer, Header, Static
+from textual.worker import Worker, WorkerState
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -63,6 +64,12 @@ from board import (  # noqa: E402
 # the network rather than on GitLab: a dozen at once is polite and a lot
 # faster than one at a time.
 AT_ONCE = 8
+
+# One turn of the circle, a frame per tick. Braille rather than an ASCII
+# wheel: it is one cell wide in every terminal, so the line beside it does
+# not jitter as the circle turns.
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+SPINNER_TICK = 0.1
 
 REVIEWS_DIR = STATE_DIR / "reviews"
 MR_SESSIONS_PATH = STATE_DIR / "mr_sessions.json"
@@ -673,6 +680,9 @@ class ReviewApp(App):
     Line .body-text {{ height: auto; }}
     Line .body-review {{ height: auto; margin: 1 0 0 0; }}
     ThreadView {{ padding: 0; }}
+    /* A line of its own above the board, so the rows do not move when the
+       circle appears and the board keeps its full height either way. */
+    #spinner {{ height: 1; padding: 0 1; color: $accent; }}
     .section {{ color: $accent; margin: 1 0 0 0; }}
     .columns {{ color: $text-muted; }}
     """
@@ -699,13 +709,17 @@ class ReviewApp(App):
         self.rows: list[Row] = []
         self.asking: set[str] = set()  # merge requests a worker is busy with
         self.cursor = ""  # the merge request the keys act on
+        self.frame = 0  # which turn of the spinner is on screen
 
     def compose(self) -> ComposeResult:
         yield Header()
+        yield Static("", id="spinner")
         yield VerticalScroll(id="rows")
         yield Footer()
 
     def on_ready(self) -> None:
+        # Paused until a read starts, so an idle board costs no ticks.
+        self.spinner = self.set_interval(SPINNER_TICK, self.turn_spinner, pause=True)
         # Not `on_mount`: the screen settles its own focus after that, and with
         # `AUTO_FOCUS = None` that means clearing it. Loading here puts the
         # cursor on a row for good, instead of leaving the board deaf to every
@@ -737,6 +751,29 @@ class ReviewApp(App):
         self.read_threads()
         self.annotate()
         self.call_from_thread(self.populate)
+
+    def on_worker_state_changed(self, event: Worker.StateChanged) -> None:
+        """Turn the circle while the board is being read.
+
+        Tied to the worker rather than to `load()` itself: a read that raises
+        partway, or one `r` cancels, would otherwise leave the circle turning
+        for good. Every end of the worker stops it, however it ended.
+        """
+        if event.worker.group != "load":
+            return
+        if event.state is WorkerState.RUNNING:
+            self.frame = 0
+            self.turn_spinner()
+            self.spinner.resume()
+        else:
+            self.spinner.pause()
+            self.query_one("#spinner", Static).update("")
+
+    def turn_spinner(self) -> None:
+        """Show the next frame, beside the word for what is taking the time."""
+        frame = SPINNER[self.frame % len(SPINNER)]
+        self.frame += 1
+        self.query_one("#spinner", Static).update(f"{frame} {t('updating')}")
 
     def read_threads(self) -> None:
         """Settle every row's threads, so the badge and the body agree.
