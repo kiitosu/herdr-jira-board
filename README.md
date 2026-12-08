@@ -415,6 +415,9 @@ after it does — a thread nobody opened is not on screen to show one.
   session is used, and started if it is not running. When it names none — or
   the merge request is someone else's — a throwaway session is started in a tab
   called `mr-!<number>`, recorded separately from the issue sessions
+- A settled merge request has nothing to send, so `Enter` there only brings its
+  session up. The key always takes you to the session, and sends as well when
+  there is something to send
 - `x` closes throwaway sessions whose merge request has nothing open left
 - `o` opens a browser on what the cursor is on — the thread itself from a
   thread's row, the merge request from its own — and `r` fetches again

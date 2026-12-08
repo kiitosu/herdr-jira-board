@@ -1140,3 +1140,66 @@ async def test_a_thread_without_comment_ids_opens_the_merge_request(ui_thread, m
         await pilot.press("o")
         await pilot.pause()
     assert opened == [mr().url]
+
+
+# ---- where `enter` takes you ----
+
+@pytest.mark.asyncio
+async def test_a_settled_merge_request_still_takes_you_to_its_session(ui, monkeypatch):
+    """`enter` on a settled row used to answer nothing, which reads as broken."""
+    ui.rows[0].mr.resolved = True
+    ui.rows[0].pane = "w1:p1"
+    asked: list[str] = []
+    went: list[str] = []
+    monkeypatch.setattr(review.ReviewApp, "ask", lambda self, view: asked.append(view.row.mr.key))
+    monkeypatch.setattr(review.ReviewApp, "focus_session", lambda self, pane: went.append(pane))
+    async with ui.run_test() as pilot:
+        await settled(ui, pilot)
+        await pilot.press("enter")
+        for _ in range(50):
+            if went:
+                break
+            await pilot.pause(0.05)
+        assert went == ["w1:p1"]
+        assert asked == []  # there was nothing to send
+
+
+@pytest.mark.asyncio
+async def test_a_settled_merge_request_with_no_session_says_where_it_cannot_go(
+    ui, monkeypatch
+):
+    """Saying nothing is what made the key look dead in the first place."""
+    ui.rows[0].mr.resolved = True
+    ui.rows[0].pane = ""
+    said: list[str] = []
+    went: list[str] = []
+    monkeypatch.setattr(review.ReviewApp, "focus_session", lambda self, pane: went.append(pane))
+    monkeypatch.setattr(
+        review.ReviewApp, "say",
+        lambda self, message, severity="information": said.append(message),
+    )
+    async with ui.run_test() as pilot:
+        await settled(ui, pilot)
+        await pilot.press("enter")
+        for _ in range(50):
+            if said:
+                break
+            await pilot.pause(0.05)
+        assert said == [board.MESSAGES["no_session"]["ja"].format(iid=1)]
+        assert went == []
+
+
+@pytest.mark.asyncio
+async def test_an_unsettled_merge_request_is_still_sent_rather_than_just_opened(
+    ui, monkeypatch
+):
+    """Going to the session must not have replaced sending to it."""
+    ui.rows[0].mr.resolved = False
+    ui.rows[0].pane = "w1:p1"
+    asked: list[str] = []
+    monkeypatch.setattr(review.ReviewApp, "ask", lambda self, view, one=None: asked.append(view.row.mr.key))
+    async with ui.run_test() as pilot:
+        await settled(ui, pilot)
+        await pilot.press("enter")
+        await pilot.pause()
+        assert asked == [ui.rows[0].mr.key]

@@ -1015,10 +1015,18 @@ class ReviewApp(App):
         self.load()
 
     def action_ask(self) -> None:
-        """Send to the session: one thread from its row, all of them from the top."""
+        """Go to the session, and send it the threads when there are any.
+
+        A settled merge request has nothing to send, but the session is
+        still where the user was heading: `enter` used to answer a settled
+        row with nothing at all, which reads as a dead key.
+        """
         line = self.current
         view = self.current_row
-        if view is None or view.row.mr.resolved:
+        if view is None:
+            return
+        if view.row.mr.resolved:
+            self.go_to_session(view.row)
             return
         if view.row.status == "working":
             self.notify(t("session_busy", key=view.row.pane), severity="warning")
@@ -1091,6 +1099,18 @@ class ReviewApp(App):
         # later would yank them out of wherever they had moved on to.
         if existing:
             self.focus_session(row.pane)
+
+    @work(thread=True)
+    def go_to_session(self, row: Row) -> None:
+        """Bring up a row's session with nothing to send it.
+
+        Off the UI thread because it shells out to herdr twice, and a
+        board that stops answering keys mid-jump is worse than a slow one.
+        """
+        if not row.pane:
+            self.say(t("no_session", iid=row.mr.iid))
+            return
+        self.focus_session(row.pane)
 
     def focus_session(self, pane: str) -> None:
         """Bring the tab holding this pane to the front."""
