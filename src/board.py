@@ -320,6 +320,10 @@ MESSAGES: dict[str, dict[str, str]] = {
     "col_issue": {"en": "Issue", "ja": "課題"},
     "col_state": {"en": "State", "ja": "状態"},
     "col_notes": {"en": "Note", "ja": "件数"},
+    "col_updated": {"en": "Updated", "ja": "更新"},
+    "age_minutes": {"en": "{n}m ago", "ja": "{n}分前"},
+    "age_hours": {"en": "{n}h ago", "ja": "{n}時間前"},
+    "age_days": {"en": "{n}d ago", "ja": "{n}日前"},
     # The column needs no heading: the mark in the cells says what it is.
     "col_thumbs": {"en": "", "ja": ""},
     "col_session": {"en": "Session", "ja": "セッション"},

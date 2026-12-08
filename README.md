@@ -375,9 +375,10 @@ session uses it; a session opened for an issue takes its directory from
 `project_dirs`, like every other session.
 
 Each row is one open merge request: its number, the issue key its branch names,
-whose turn it is, how many comments it has, the thumbs up it carries, and the
-state of the session it would be discussed in. A dependency bot's merge requests, and
-its automatic notices inside a discussion, are left out — neither is a review.
+whose turn it is, how long since it moved, how many comments it has, the
+thumbs up it carries, and the state of the session it would be discussed in.
+A dependency bot's merge requests, and its automatic notices inside a
+discussion, are left out — neither is a review.
 
 Whose turn it is comes from who wrote last in each thread: a thread nobody has
 answered since someone else wrote is yours (`● yours`), one you answered last
@@ -388,6 +389,11 @@ On someone else's merge request only the threads you wrote in are counted. A
 discussion between two other people is not waiting on you whoever wrote last,
 and one whose points you have all answered reads as settled — your part of
 that review is done, whatever is left between them.
+
+The `Updated` column is how long ago, not a clock time — `45m ago`, `3h ago`,
+`9d ago` — because what a board is read for is who has been waiting and for
+how long. A merge request is dated by its own last change, a thread by its
+last comment. Anything older than 99 days still reads `99d ago`.
 
 The `👍` column is read, never given: a merge request shows its own thumbs up,
 a thread the ones its comments carry. GitLab serves award emoji per comment
