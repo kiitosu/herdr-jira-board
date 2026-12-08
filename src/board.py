@@ -348,6 +348,10 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "That session is working ({key}); nothing was sent.",
         "ja": "セッションが作業中のため送りませんでした（{key}）。",
     },
+    "no_session": {
+        "en": "!{iid} has no session to go to.",
+        "ja": "!{iid} には行き先のセッションがありません。",
+    },
     "asked": {"en": "Sent !{iid} to its session.", "ja": "!{iid} をセッションに送りました。"},
     "send_failed": {"en": "Could not send: {detail}", "ja": "送信できませんでした: {detail}"},
     "no_temp_sessions": {
