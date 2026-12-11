@@ -67,3 +67,39 @@ def test_language_override(tmp_path):
         assert board.LANG == "en"  # invalid value keeps the previous language
     finally:
         board.LANG = original
+
+
+def test_card_dates_default_to_created_and_due(tmp_path):
+    original = board.CARD_DATES
+    try:
+        cfg = board.Config.load(write(tmp_path, BASE + 'api_token = "t"\n'))
+        assert cfg.card_dates == ["created", "due"]
+        assert cfg.start_date_field == ""
+    finally:
+        board.CARD_DATES = original
+
+
+def test_card_dates_choose_which_dates_a_card_shows(tmp_path):
+    original = board.CARD_DATES
+    try:
+        cfg = board.Config.load(write(
+            tmp_path,
+            BASE + 'api_token = "t"\ncard_dates = ["start", "due"]\n'
+            'start_date_field = "customfield_10611"\n',
+        ))
+        assert cfg.card_dates == ["start", "due"]
+        assert cfg.start_date_field == "customfield_10611"
+        assert board.CARD_DATES == ["start", "due"]
+    finally:
+        board.CARD_DATES = original
+
+
+def test_an_unknown_date_name_is_dropped(tmp_path):
+    """A typo should cost one date, not the whole line."""
+    original = board.CARD_DATES
+    try:
+        cfg = board.Config.load(write(
+            tmp_path, BASE + 'api_token = "t"\ncard_dates = ["due", "updated"]\n'))
+        assert cfg.card_dates == ["due"]
+    finally:
+        board.CARD_DATES = original

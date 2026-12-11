@@ -103,6 +103,16 @@ api_token = ""
 # what it starts as. Default: true.
 # preview = false
 
+# Optional: which dates each card shows, in the order given. Known names are
+# "created", "start" and "due"; an unknown one is ignored. Default:
+# ["created", "due"]. An empty list leaves the dates off the cards.
+# card_dates = ["start", "due"]
+
+# Optional: the id of Jira's start-date field on your site. "start" in
+# card_dates needs it, because a custom field's id differs per site. Find it at
+# <site>/rest/api/3/field, or in the URL of the field's own settings page.
+# start_date_field = "customfield_10611"
+
 # Optional: working directory for Claude sessions, per Jira project key.
 # Defaults to your home directory when not set.
 [project_dirs]

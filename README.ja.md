@@ -66,7 +66,8 @@ English version: [README.md](README.md)
   閉じれば次の更新で消えます
 - `herdr agent list` を5秒ごとにポーリングし、カードにセッション状態バッジ
   (working / blocked / idle / done) を表示
-- カードに作成日と期限を表示（期限切れは赤、3日以内は黄）
+- カードに作成日と期限を表示（期限切れは赤、3日以内は黄）。
+  設定 `card_dates` で、作成日・開始日・期限のどれを出すかを選べます
 - `bin/jira-board --dump` で同じ盤面を TUI なしのテキスト（または JSON）で出力。
   Claude Code から読ませるスキルも同梱 — [Claude からボードを読む](#claude-からボードを読む)
 - タブアクション: 今いるタブに対応する Jira 課題をブラウザで開けます —
@@ -110,7 +111,8 @@ api_token = "<API トークン>"
 
 すべてのオプション（`api_token_cmd`, `jql`, `exclude_statuses`,
 `exclude_issuetypes`, `exclude_labels`, `status_order`, `phase_labels`,
-`board_priority`, `status_labels`, `language`, `preview`, `[project_dirs]`）は
+`board_priority`, `status_labels`, `language`, `preview`, `card_dates`,
+`start_date_field`, `[project_dirs]`）は
 `config.toml.example` のコメントを参照してください。
 
 ## 使い方

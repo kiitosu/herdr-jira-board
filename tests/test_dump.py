@@ -115,6 +115,21 @@ def test_dates_line_omits_an_unset_due_date():
     assert board.t("due_label") not in line
 
 
+def test_dates_line_shows_the_start_date_when_asked_for():
+    issue = board.Issue(key="X-1", summary="", status="To Do", category="new",
+                        issuetype="Task", created="2026-08-01", start="2026-08-10",
+                        duedate="2026-08-20")
+    line = board.dates_line(issue, TODAY, show=["start", "due"])
+    assert "2026-08-10" in line and "2026-08-20" in line
+    assert "2026-08-01" not in line  # created was not asked for
+
+
+def test_dates_line_omits_a_date_the_issue_does_not_carry():
+    issue = board.Issue(key="X-2", summary="", status="To Do", category="new",
+                        issuetype="Task", created="2026-08-01")
+    assert board.dates_line(issue, TODAY, show=["start"]) == ""
+
+
 def test_dates_line_is_empty_without_dates():
     assert board.dates_line(board.Issue(key="X-9", summary="", status="To Do",
                                         category="new", issuetype="Task"), TODAY) == ""
