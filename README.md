@@ -72,7 +72,7 @@ and hands a thread to the session that already has the work.
 - Session status badges (working / blocked / idle / done) on each card,
   refreshed every 5 seconds via `herdr agent list`
 - Each card shows its created date and due date; overdue is red, due within
-  3 days yellow
+  3 days yellow. `card_dates` chooses which of created, start and due appear
 - `bin/jira-board --dump` prints the same board as text (or JSON) without the
   TUI, and an optional Claude Code skill lets Claude read it — see
   [Reading the board from Claude](#reading-the-board-from-claude)
@@ -120,7 +120,8 @@ api_token = "<your API token>"
 See the comments in `config.toml.example` for all options
 (`api_token_cmd`, `jql`, `exclude_statuses`, `exclude_issuetypes`,
 `exclude_labels`, `status_order`, `phase_labels`, `board_priority`,
-`status_labels`, `language`, `preview`, `[project_dirs]`).
+`status_labels`, `language`, `preview`, `card_dates`, `start_date_field`,
+`[project_dirs]`).
 
 ## Usage
 

@@ -120,6 +120,7 @@ MESSAGES: dict[str, dict[str, str]] = {
         "ja": "これらのタブを閉じますか。タブの中で動いているセッションも終わります。"},
     "closed_tabs": {"en": "Closed {ok}/{total} tabs", "ja": "{total} 個中 {ok} 個のタブを閉じました"},
     "created_label": {"en": "created", "ja": "作成"},
+    "start_label": {"en": "start", "ja": "開始"},
     "due_label": {"en": "due", "ja": "期限"},
     "pick_transition": {"en": "Select a transition for [b]{key}[/b]:",
                         "ja": "[b]{key}[/b] のトランジションを選択:"},
@@ -377,6 +378,19 @@ def set_language(lang: str | None) -> None:
         LANG = lang
 
 
+# Which dates a card shows, and in what order. A card is read at a glance, so
+# the dates are what the user chose to keep, not everything Jira holds.
+CARD_DATES: list[str] = ["created", "due"]
+DATE_NAMES = ("created", "start", "due")
+
+
+def set_card_dates(names: object) -> None:
+    """Apply the config override; anything but a list of known names is ignored."""
+    global CARD_DATES
+    if isinstance(names, list):
+        CARD_DATES = [n for n in names if n in DATE_NAMES]
+
+
 # Key-binding descriptions are fixed at class-definition time, so apply the
 # config override before the widget classes below are defined.
 try:
@@ -569,6 +583,11 @@ class Config:
     project_dirs: dict[str, str] = field(default_factory=dict)
     # Whether the session preview starts on; `p` toggles it for the session.
     preview: bool = True
+    # Which of created / start / due a card shows, in that order.
+    card_dates: list[str] = field(default_factory=lambda: ["created", "due"])
+    # The id of Jira's start-date field, which differs per site ("" = no start
+    # date). A custom field has no fixed id, so it cannot be hard-coded here.
+    start_date_field: str = ""
     # Where the review board reads merge requests from; None = not configured,
     # which is how a Jira-only setup keeps the review board out of its way.
     gitlab: "GitLabConfig | None" = None
@@ -580,6 +599,7 @@ class Config:
             raise SystemExit(t("config_missing", path=path))
         raw = tomllib.loads(path.read_text())
         set_language(raw.get("language"))
+        set_card_dates(raw.get("card_dates"))
         token = raw.get("api_token", "")
         if not token and raw.get("api_token_cmd"):
             token = subprocess.run(
@@ -608,6 +628,8 @@ class Config:
                               for k, v in (raw.get("issuetype_colors") or {}).items() if v},
             project_dirs=raw.get("project_dirs", {}),
             preview=bool(raw.get("preview", True)),
+            card_dates=list(CARD_DATES),
+            start_date_field=str(raw.get("start_date_field") or ""),
             gitlab=GitLabConfig.parse(raw.get("gitlab")),
         )
 
@@ -673,6 +695,7 @@ class Issue:
     category: str  # new / indeterminate / done
     issuetype: str
     created: str = ""  # YYYY-MM-DD
+    start: str | None = None  # YYYY-MM-DD, None when unset or not configured
     duedate: str | None = None  # YYYY-MM-DD, None when the issue has no due date
     labels: list[str] = field(default_factory=list)
     priority: str = ""  # Jira priority name ("" when the field is hidden)
@@ -695,9 +718,15 @@ class Jira:
     ISSUE_FIELDS = ["summary", "status", "issuetype", "created", "duedate",
                     "labels", "priority", "parent"]
 
-    @staticmethod
-    def _parse_issue(it: dict) -> Issue:
+    @property
+    def issue_fields(self) -> list[str]:
+        """The fields to ask Jira for, with the site's start-date field when set."""
+        field_id = self.cfg.start_date_field
+        return self.ISSUE_FIELDS + ([field_id] if field_id else [])
+
+    def _parse_issue(self, it: dict) -> Issue:
         f = it["fields"]
+        start = f.get(self.cfg.start_date_field) if self.cfg.start_date_field else None
         parent = f.get("parent") or {}
         return Issue(
             key=it["key"],
@@ -707,6 +736,7 @@ class Jira:
             issuetype=(f.get("issuetype") or {}).get("name", ""),
             # created is a timestamp ("2026-08-13T20:53:14.000+0900"), duedate a plain date
             created=(f.get("created") or "")[:10],
+            start=(start or None) if isinstance(start, str) else None,
             duedate=f.get("duedate") or None,
             labels=list(f.get("labels") or []),
             priority=(f.get("priority") or {}).get("name", ""),
@@ -717,7 +747,7 @@ class Jira:
     def search(self) -> list[Issue]:
         r = self.http.post(
             "/rest/api/3/search/jql",
-            json={"jql": self.cfg.jql, "maxResults": 100, "fields": self.ISSUE_FIELDS},
+            json={"jql": self.cfg.jql, "maxResults": 100, "fields": self.issue_fields},
         )
         r.raise_for_status()
         issues = [self._parse_issue(it) for it in r.json().get("issues", [])]
@@ -727,7 +757,7 @@ class Jira:
     def issue(self, key: str) -> Issue | None:
         """One issue by key, shaped like a search hit (None when it is gone)."""
         r = self.http.get(f"/rest/api/3/issue/{key}",
-                          params={"fields": ",".join(self.ISSUE_FIELDS)})
+                          params={"fields": ",".join(self.issue_fields)})
         if r.status_code == 404:
             return None
         r.raise_for_status()
@@ -1725,14 +1755,21 @@ def kind_markup(issue: Issue, color: str) -> str:
     return f"[{color}]{issue.issuetype}[/]" if color else f"[dim]{issue.issuetype}[/]"
 
 
-def dates_line(issue: Issue, today: date | None = None) -> str:
-    """Created date, plus the due date colored by urgency. Empty when neither is set."""
+def dates_line(issue: Issue, today: date | None = None,
+               show: list[str] | None = None) -> str:
+    """The dates the config asked for, in its order. Empty when none is set.
+
+    The due date is the one coloured by urgency: it is the date a card is
+    chased for. A date the issue does not carry is left out rather than
+    shown empty, so a card stays as short as what it knows.
+    """
+    value = {"created": issue.created, "start": issue.start, "due": issue.duedate}
     parts = []
-    if issue.created:
-        parts.append(f"[dim]{t('created_label')} {issue.created}[/]")
-    if issue.duedate:
-        style = due_style(issue.duedate, today or date.today())
-        parts.append(f"[{style}]{t('due_label')} {issue.duedate}[/]")
+    for name in (CARD_DATES if show is None else show):
+        if not value.get(name):
+            continue
+        style = due_style(issue.duedate, today or date.today()) if name == "due" else "dim"
+        parts.append(f"[{style}]{t(name + '_label')} {value[name]}[/]")
     return "  ".join(parts)
 
 
