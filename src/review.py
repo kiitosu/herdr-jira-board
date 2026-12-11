@@ -287,9 +287,17 @@ class GitLab:
                 (n.get("author") or {}).get("id") == self.cfg.author_id for n in real
             ):
                 continue
-            # Only a diff discussion can be resolved. A plain comment carries no
-            # `resolved` at all, and reading its absence as "settled" would drop
-            # every question asked outside the diff.
+            # A comment of your own is not a thread. GitLab marks one left with
+            # `Comment` rather than `Start thread` as an individual note, and
+            # your own asks nothing of anyone. Someone else's still counts: a
+            # question is a question whichever button they pressed.
+            if discussion.get("individual_note") and all(
+                (n.get("author") or {}).get("id") == self.cfg.author_id for n in real
+            ):
+                continue
+            # Only a diff discussion can be resolved. A thread opened outside
+            # the diff carries no `resolved` at all, and reading its absence as
+            # "settled" would drop every question asked off the diff.
             resolvable = [n for n in real if n.get("resolvable")]
             if resolvable and all(n.get("resolved") for n in resolvable):
                 continue

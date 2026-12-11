@@ -209,15 +209,35 @@ def test_a_bots_automatic_notice_is_not_a_thread_to_answer():
     assert gl.threads(mr()) == []
 
 
-def test_a_plain_comment_counts_as_open_though_it_can_never_be_resolved():
+def test_a_thread_off_the_diff_counts_as_open_though_it_can_never_be_resolved():
     """GitLab omits `resolved` outside the diff; that absence is not agreement."""
     gl = gitlab_with(
-        [{"id": "eeeeee55",
+        [{"id": "eeeeee55", "individual_note": False,
           "notes": [{"body": "general note", "author": {"username": "sato_k", "id": 9}}]}]
     )
     threads = gl.threads(mr())
     assert len(threads) == 1
     assert threads[0].where() == ""
+
+
+def test_a_comment_of_your_own_is_not_a_thread_and_waits_on_nobody():
+    """`Comment` leaves an individual note; only `Start thread` asks for a reply."""
+    gl = gitlab_with(
+        [{"id": "cccccc33", "individual_note": True,
+          "notes": [{"body": "レビューお願いします", "resolvable": False,
+                     "author": {"username": "you", "id": 7}}]}]
+    )
+    assert gl.threads(mr()) == []
+
+
+def test_someone_elses_comment_still_waits_on_you():
+    """A question is a question whichever button they pressed."""
+    gl = gitlab_with(
+        [{"id": "bbbbbb22", "individual_note": True,
+          "notes": [{"body": "ここ意図通りですか", "resolvable": False,
+                     "author": {"username": "sato_k", "id": 9}}]}]
+    )
+    assert len(gl.threads(mr())) == 1
 
 
 # ---- which prompt ----

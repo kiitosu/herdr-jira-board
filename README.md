@@ -385,6 +385,12 @@ answered since someone else wrote is yours (`● yours`), one you answered last
 is theirs (`◐ theirs`), and a merge request with no thread left open is
 settled (`○ settled`). One thread waiting on you makes the whole row yours.
 
+A comment of your own is not a thread. GitLab keeps what you leave with
+`Comment` apart from what you open with `Start thread`, and only the second
+asks for a reply, so your own plain comment is counted as nobody's turn.
+Someone else's still counts: a question is a question whichever button they
+pressed.
+
 On someone else's merge request only the threads you wrote in are counted. A
 discussion between two other people is not waiting on you whoever wrote last,
 and one whose points you have all answered reads as settled — your part of
