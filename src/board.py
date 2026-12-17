@@ -53,6 +53,7 @@ from rich.text import Text
 from textual import events, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
+from textual.keys import _character_to_key
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Footer, Header, HelpPanel, OptionList, Static
@@ -1996,7 +1997,42 @@ class CloseTabsConfirm(ModalScreen["bool | None"]):
 
 # ---------------------------------------------------------------- app
 
-class BoardApp(App):
+# A vowel typed in romaji input becomes its kana on the keystroke itself, so
+# `o` is confirmed as `お` where every other letter is confirmed as `ｏ` would
+# be. These five are the only letters that reach the board as kana.
+VOWEL_KANA = {"あ": "a", "い": "i", "う": "u", "え": "e", "お": "o"}
+
+
+def plain_character(character: str | None) -> str | None:
+    """The ASCII character a confirmed IME one stands for; None for the rest.
+
+    Full-width `！` to `～` sit a fixed 0xFEE0 above their ASCII twins.
+    """
+    if not character or len(character) != 1:
+        return None
+    if "！" <= character <= "～":
+        return chr(ord(character) - 0xFEE0)
+    return VOWEL_KANA.get(character)
+
+
+class WideKeys:
+    """Let a full-width letter work as the key it stands for.
+
+    With a Japanese IME on, the terminal sends `ｒ` where the board expects
+    `r`. That matches no binding, so every command read as dead — and the
+    board is used beside sessions written in Japanese, which is exactly when
+    the IME is on.
+    """
+
+    async def on_event(self, event: events.Event) -> None:
+        if isinstance(event, events.Key):
+            plain = plain_character(event.character)
+            if plain:
+                event = events.Key(_character_to_key(plain), plain)
+        await super().on_event(event)
+
+
+class BoardApp(WideKeys, App):
     TITLE = "Jira Board"
     # The default auto-focus takes the first focusable widget — a Column, not
     # a card — and can land after populate() focused the first card, stealing
