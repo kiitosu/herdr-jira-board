@@ -1,6 +1,7 @@
 import subprocess
 
 import pytest
+from textual import events
 
 import board
 
@@ -490,3 +491,29 @@ async def test_preview_hides_when_the_transcript_has_no_reply_yet(app, monkeypat
         for _ in range(10):
             await pilot.pause(0.05)
         assert not app.query_one(board.Preview).display
+
+
+def test_plain_character_maps_the_full_width_letters():
+    assert board.plain_character("ｒ") == "r"
+    assert board.plain_character("Ｌ") == "L"
+    assert board.plain_character("？") == "?"
+    assert board.plain_character("r") is None  # already plain
+    assert board.plain_character("お") == "o"  # romaji input confirms a vowel as kana
+    assert board.plain_character("か") is None  # a kana no single key makes
+    assert board.plain_character(None) is None
+
+
+@pytest.mark.asyncio
+async def test_a_full_width_key_runs_its_command(app):
+    """With the IME on the terminal sends `？`, and the board should still answer.
+
+    The event is posted the way the terminal parser builds it, with the
+    character alongside the name: Pilot takes key names and leaves the
+    character empty, which is not what the board has to cope with.
+    """
+    async with app.run_test() as pilot:
+        await wait_for_cards(app, pilot)
+        assert not app.query(board.HelpPanel)
+        app.post_message(events.Key("fullwidth_question_mark", "？"))
+        await pilot.pause()
+        assert app.query(board.HelpPanel)

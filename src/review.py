@@ -45,6 +45,7 @@ from board import (  # noqa: E402
     STATE_DIR,
     Config,
     GitLabConfig,
+    WideKeys,
     agent_statuses,
     find_key,
     find_session_pane,
@@ -696,7 +697,7 @@ class RowView(Line):
 
 
 
-class ReviewApp(App):
+class ReviewApp(WideKeys, App):
     TITLE = "Review Board"
     # populate() places the cursor itself, after the rows exist. Textual's
     # auto-focus would race it: it fires on mount, and the restore that runs
