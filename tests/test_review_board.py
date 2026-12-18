@@ -1390,3 +1390,34 @@ async def test_an_empty_box_closes_without_asking_gitlab_for_anything(ui_thread)
         await pilot.pause()
         assert not ui_thread.query_one("#goto", review.Input).has_class("asking")
     assert ui_thread.opened == []
+
+
+@pytest.mark.asyncio
+async def test_a_settled_merge_request_you_went_to_find_is_still_sent(ui, monkeypatch):
+    """You opened it to have it read, so `enter` reads it rather than hunting
+    for a session that was never started."""
+    ui.rows[0].mr.resolved = True
+    ui.rows[0].opened = True
+    ui.rows[0].pane = ""
+    asked: list[str] = []
+    went: list[str] = []
+    monkeypatch.setattr(review.ReviewApp, "ask",
+                        lambda self, view, one=None: asked.append(view.row.mr.key))
+    monkeypatch.setattr(review.ReviewApp, "focus_session",
+                        lambda self, pane: went.append(pane))
+    async with ui.run_test() as pilot:
+        await settled(ui, pilot)
+        await pilot.press("enter")
+        for _ in range(50):
+            if asked:
+                break
+            await pilot.pause(0.05)
+        assert asked == [ui.rows[0].mr.key]
+        assert went == []
+
+
+def test_a_merge_request_with_nothing_open_is_sent_as_a_diff_to_read():
+    prompt = review.prompt_to_read(mr(iid=4179, author="sato_k"))
+    assert "!4179" in prompt
+    assert "glab mr diff 4179 -R my-group/my-app" in prompt
+    assert mr().url in prompt

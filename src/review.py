@@ -436,6 +436,24 @@ def read_review(mr: MergeRequest, thread: Thread) -> str:
         return ""
 
 
+def prompt_to_read(mr: MergeRequest) -> str:
+    """What the board sends about a merge request with nothing open on it.
+
+    A merge request you went and found is one you have been asked to read, so
+    the session starts from the diff rather than from a thread. Nothing is
+    written to a file: with no thread to hang it under the board has nowhere
+    to show it, and the reading belongs in the session's own tab.
+    """
+    return "\n".join([
+        f"{mr.author} さんの MR !{mr.iid} をレビューしてください。",
+        "未解決のコメントはないので、差分から読んでください。",
+        f"差分は glab mr diff {mr.iid} -R {mr.project} で取れます。",
+        "気づいた点はこのセッションに書いてください。MR への投稿はしないでください。",
+        "",
+        f"MR: {mr.url}",
+    ])
+
+
 def prompt_for(mr: MergeRequest, threads: list[Thread]) -> str:
     """What the board sends to a session about one merge request's threads.
 
@@ -1166,7 +1184,10 @@ class ReviewApp(WideKeys, App):
         view = self.current_row
         if view is None:
             return
-        if view.row.mr.resolved:
+        # A merge request you went and found is one you mean to read, so the
+        # key starts a session on it even with nothing open. Everywhere else
+        # a settled row has nothing to send, and only brings its session up.
+        if view.row.mr.resolved and not view.row.opened:
             self.go_to_session(view.row)
             return
         if view.row.status == "working":
@@ -1205,11 +1226,11 @@ class ReviewApp(WideKeys, App):
             threads = self.threads_of(row)
             if threads:
                 row.threads = threads
-        if not threads:
+        if not threads and not row.opened:
             self.say(t("no_open_threads", iid=row.mr.iid))
             return
         REVIEWS_DIR.mkdir(parents=True, exist_ok=True)
-        prompt = prompt_for(row.mr, threads)
+        prompt = prompt_for(row.mr, threads) if threads else prompt_to_read(row.mr)
         # A session that is already there is sent to; one that is not is
         # started with the prompt as its first message, so the two paths
         # differ only in whether a tab has to be made first.
