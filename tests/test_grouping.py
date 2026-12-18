@@ -70,9 +70,17 @@ def app(monkeypatch):
 
 
 async def wait_for_cards(app, pilot):
+    """Wait until the cards are mounted and the board has stopped adding more.
+
+    Returning on the first card raced the rest of the mounting: on a loaded
+    machine the assertions that follow saw half a board.
+    """
+    seen = -1
     for _ in range(50):
-        if list(app.query(board.Card)):
+        count = len(app.query(board.Card))
+        if count and count == seen:
             return
+        seen = count
         await pilot.pause(0.05)
     raise AssertionError("cards never appeared")
 

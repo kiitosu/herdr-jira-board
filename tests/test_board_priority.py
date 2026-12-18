@@ -151,9 +151,14 @@ def app(monkeypatch):
 @pytest.mark.asyncio
 async def test_cards_wear_their_rank_and_sort_by_it(app):
     async with app.run_test() as pilot:
+        # Until the count stops growing: the first card appears before the
+        # rest, and the order below needs the whole column.
+        seen = -1
         for _ in range(50):
-            if list(app.query(board.Card)):
+            count = len(app.query(board.Card))
+            if count and count == seen:
                 break
+            seen = count
             await pilot.pause(0.05)
         cards = list(app.query(board.Card))
         assert [c.issue.key for c in cards] == ["KAN-1", "KAN-2", "KAN-3"]

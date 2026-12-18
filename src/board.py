@@ -2224,6 +2224,9 @@ class BoardApp(WideKeys, App):
         # dropped, so settle it again once the refresh has run — without
         # stealing a focus that did take.
         self.call_after_refresh(self.focus_card, focused, True)
+        # Scrolling needs the sizes the layout has not worked out yet, so the
+        # card is brought into view after the same refresh.
+        self.call_after_refresh(self.show_card, focused)
         self.update_badges()
 
     def focus_card(self, key: str = "", only_if_unset: bool = False) -> None:
@@ -2243,6 +2246,26 @@ class BoardApp(WideKeys, App):
         wanted = next((c for c in cards if c.issue.key == key), None)
         if (card := wanted or next(iter(cards), None)) is not None:
             card.focus()
+
+    def show_card(self, key: str = "") -> None:
+        """Scroll `key`'s card into view, in its own column.
+
+        A column keeps the scroll it had before the board was laid out again,
+        so a card that moved to the top of a column scrolled halfway down
+        holds the focus from off screen. The card is found by key rather than
+        read off `self.focused`: between the rebuild and the focus settling,
+        the focus sits on a Column.
+
+        `scroll_visible` rather than scrolling the column here: the cards have
+        no size yet on the refresh that mounts them, and asking the column to
+        scroll to a card of no height does nothing. Textual's own call waits
+        for the layout.
+        """
+        cards = list(self.query(Card))
+        card = next((c for c in cards if c.issue.key == key), None) \
+            or next(iter(cards), None)
+        if card is not None:
+            card.scroll_visible(top=True, animate=False)
 
     def action_toggle_hidden(self) -> None:
         """Reveal the label-hidden cards (dimmed, in place), and tuck them away.
