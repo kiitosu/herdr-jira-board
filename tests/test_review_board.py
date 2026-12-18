@@ -1190,6 +1190,7 @@ async def test_a_settled_merge_request_still_takes_you_to_its_session(ui, monkey
     """`enter` on a settled row used to answer nothing, which reads as broken."""
     ui.rows[0].mr.resolved = True
     ui.rows[0].pane = "w1:p1"
+    monkeypatch.setattr(review, "agent_statuses", lambda: {"w1:p1": "idle"})
     asked: list[str] = []
     went: list[str] = []
     monkeypatch.setattr(review.ReviewApp, "ask", lambda self, view: asked.append(view.row.mr.key))
@@ -1425,7 +1426,7 @@ def test_a_merge_request_with_nothing_open_is_sent_as_a_diff_to_read():
 
 def test_an_existing_session_is_brought_up_before_the_prompt_is_sent(monkeypatch):
     """Sending waits on the agent, and that wait was a board doing nothing."""
-    app = app_with(monkeypatch, statuses={})
+    app = app_with(monkeypatch, statuses={"w1:p1": "idle"})
     row = review.Row(mr(iid=412), pane="w1:p1")
     row.threads = [review.Thread(id="abc123", author="sato_k", body="why?")]
     app.rows = [row]
@@ -1443,3 +1444,33 @@ def test_an_existing_session_is_brought_up_before_the_prompt_is_sent(monkeypatch
     app._ask(view, None)
 
     assert order == ["focus w1:p1", "send w1:p1"]
+
+
+def test_a_session_whose_tab_was_closed_is_started_again(monkeypatch):
+    """Sending into a pane that is gone answered "could not send"."""
+    app = app_with(monkeypatch, statuses={})  # the tab was closed
+    row = review.Row(mr(iid=412), pane="w1:p1")
+    row.threads = [review.Thread(id="abc123", author="sato_k", body="why?")]
+    app.rows = [row]
+    started: list[str] = []
+    monkeypatch.setattr(review, "send_prompt",
+                        lambda pane, prompt: started.append(f"send {pane}"))
+    monkeypatch.setattr(review.ReviewApp, "open_session",
+                        lambda self, r, prompt: started.append("start") or "w1:p9")
+    monkeypatch.setattr(review.ReviewApp, "threads_of", lambda self, r: r.threads)
+    monkeypatch.setattr(review.ReviewApp, "say", lambda self, m, severity="information": None)
+
+    view = review.RowView(row)
+    monkeypatch.setattr(view, "refresh_row", lambda: None)
+    monkeypatch.setattr(app, "call_from_thread", lambda fn, *a: fn(*a))
+    app._ask(view, None)
+
+    assert started == ["start"]
+    assert row.pane == ""
+
+
+def test_a_session_is_kept_when_herdr_itself_cannot_be_asked(monkeypatch):
+    """None is not "no agents": the record stands rather than being dropped."""
+    app = app_with(monkeypatch, statuses=None)
+    row = review.Row(mr(iid=412), pane="w1:p1")
+    assert app.live_pane(row) == "w1:p1"

@@ -278,6 +278,7 @@ class GitLab:
 
     def threads(self, mr: MergeRequest) -> list[Thread]:
         """The unresolved discussions on one merge request, oldest first."""
+        pending: list[tuple[Thread, int]] = []  # threads waiting on a reaction read
         raw = self._get(
             f"projects/{self._encoded(mr.project)}/merge_requests/{mr.iid}/discussions",
             {"per_page": 100},
@@ -322,12 +323,6 @@ class GitLab:
             first = real[0]
             last = real[-1]
             waiting_on_me = (last.get("author") or {}).get("id") != self.cfg.author_id
-            # Reacting to what someone wrote is an answer without words: the
-            # turn is theirs again, so the row stops asking for a reply you
-            # have already given. One request, and only for the threads that
-            # would otherwise be yours.
-            if waiting_on_me and isinstance(last.get("id"), int):
-                waiting_on_me = not self.answered_by_reaction(mr, last["id"])
             author = str((last.get("author") or {}).get("username") or "")
             position = first.get("position") or {}
             line = position.get("new_line") or position.get("old_line")
@@ -346,6 +341,20 @@ class GitLab:
                     updated_at=str(last.get("created_at") or ""),
                 )
             )
+            # Reacting to what someone wrote is an answer without words, so
+            # the turn is theirs again. Read after the list rather than in
+            # it: this costs a request per thread, and a merge request with
+            # twenty of them would be twenty waits one after another, with
+            # `enter` sitting on them before it can open the session.
+            if waiting_on_me and isinstance(last.get("id"), int):
+                pending.append((out[-1], int(last["id"])))
+
+        def settle(item: tuple[Thread, int]) -> None:
+            thread, note_id = item
+            if self.answered_by_reaction(mr, note_id):
+                thread.waiting_on_me = False
+
+        in_parallel(settle, pending)
         return out
 
     def awards(self, mr: MergeRequest, note_id: int) -> list[dict]:
@@ -1234,7 +1243,8 @@ class ReviewApp(WideKeys, App):
         # A session that is already there is sent to; one that is not is
         # started with the prompt as its first message, so the two paths
         # differ only in whether a tab has to be made first.
-        existing = bool(row.pane)
+
+        existing = bool(self.live_pane(row))
         try:
             if existing:
                 # The tab comes up before the prompt is sent, not after:
@@ -1262,6 +1272,20 @@ class ReviewApp(WideKeys, App):
         self.call_from_thread(view.refresh_row)
         self.say(t("asked", iid=row.mr.iid))
 
+    def live_pane(self, row: Row) -> str:
+        """The row's session, or "" when the user has closed its tab.
+
+        A row keeps the pane it was given until the next read of the board, so
+        a session closed since then still looks live: the key sends into a
+        pane that is gone and answers "could not send" rather than starting
+        the session again. `None` is not an empty list of agents — herdr
+        itself failed — and a recorded pane is not thrown away on that.
+        """
+        statuses = agent_statuses()
+        if row.pane and statuses is not None and row.pane not in statuses:
+            row.pane = ""
+        return row.pane
+
     @work(thread=True)
     def go_to_session(self, row: Row) -> None:
         """Bring up a row's session with nothing to send it.
@@ -1269,7 +1293,7 @@ class ReviewApp(WideKeys, App):
         Off the UI thread because it shells out to herdr twice, and a
         board that stops answering keys mid-jump is worse than a slow one.
         """
-        if not row.pane:
+        if not self.live_pane(row):
             self.say(t("no_session", iid=row.mr.iid))
             return
         self.focus_session(row.pane)
