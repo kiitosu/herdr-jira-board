@@ -1237,6 +1237,13 @@ class ReviewApp(WideKeys, App):
         existing = bool(row.pane)
         try:
             if existing:
+                # The tab comes up before the prompt is sent, not after:
+                # `send_prompt` waits for the agent to take it, and that wait
+                # is seconds of a board that looks like it did nothing. The
+                # user was heading for the session either way, so they watch
+                # the prompt arrive instead. A session being started needs no
+                # such care — its tab takes focus the moment it is made.
+                self.focus_session(row.pane)
                 send_prompt(row.pane, prompt)
             elif not self.open_session(row, prompt):
                 return
@@ -1254,13 +1261,6 @@ class ReviewApp(WideKeys, App):
         row.expanded = True
         self.call_from_thread(view.refresh_row)
         self.say(t("asked", iid=row.mr.iid))
-        # The reading is written in the session, so that is where the user
-        # wants to be. A session that had to be started is already in front of
-        # them (its tab takes focus as it is made); only an existing one has
-        # to be brought up, and only right away — pulling them back a minute
-        # later would yank them out of wherever they had moved on to.
-        if existing:
-            self.focus_session(row.pane)
 
     @work(thread=True)
     def go_to_session(self, row: Row) -> None:

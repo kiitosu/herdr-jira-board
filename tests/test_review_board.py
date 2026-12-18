@@ -1421,3 +1421,25 @@ def test_a_merge_request_with_nothing_open_is_sent_as_a_diff_to_read():
     assert "!4179" in prompt
     assert "glab mr diff 4179 -R my-group/my-app" in prompt
     assert mr().url in prompt
+
+
+def test_an_existing_session_is_brought_up_before_the_prompt_is_sent(monkeypatch):
+    """Sending waits on the agent, and that wait was a board doing nothing."""
+    app = app_with(monkeypatch, statuses={})
+    row = review.Row(mr(iid=412), pane="w1:p1")
+    row.threads = [review.Thread(id="abc123", author="sato_k", body="why?")]
+    app.rows = [row]
+    order: list[str] = []
+    monkeypatch.setattr(review.ReviewApp, "focus_session",
+                        lambda self, pane: order.append(f"focus {pane}"))
+    monkeypatch.setattr(review, "send_prompt",
+                        lambda pane, prompt: order.append(f"send {pane}"))
+    monkeypatch.setattr(review.ReviewApp, "threads_of", lambda self, r: r.threads)
+    monkeypatch.setattr(review.ReviewApp, "say", lambda self, m, severity="information": None)
+
+    view = review.RowView(row)
+    monkeypatch.setattr(view, "refresh_row", lambda: None)
+    monkeypatch.setattr(app, "call_from_thread", lambda fn, *a: fn(*a))
+    app._ask(view, None)
+
+    assert order == ["focus w1:p1", "send w1:p1"]
