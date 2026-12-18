@@ -1495,3 +1495,45 @@ def test_the_new_tab_is_brought_up_before_claude_is_started(monkeypatch):
 
     order = [c[:2] for c in calls]
     assert order.index(("tab", "focus")) < order.index(("start_claude",))
+
+
+@pytest.mark.asyncio
+async def test_a_busy_session_still_takes_you_to_it(ui, monkeypatch):
+    """Nothing can be sent mid-answer, but the tab is where you were going."""
+    ui.rows[0].pane = "w1:p1"
+    ui.rows[0].status = "working"
+    monkeypatch.setattr(review, "agent_statuses", lambda: {"w1:p1": "working"})
+    asked: list[str] = []
+    went: list[str] = []
+    monkeypatch.setattr(review.ReviewApp, "ask",
+                        lambda self, view, one=None: asked.append(view.row.mr.key))
+    monkeypatch.setattr(review.ReviewApp, "focus_session",
+                        lambda self, pane: went.append(pane))
+    async with ui.run_test() as pilot:
+        await settled(ui, pilot)
+        await pilot.press("enter")
+        for _ in range(50):
+            if went:
+                break
+            await pilot.pause(0.05)
+        assert went == ["w1:p1"]
+        assert asked == []  # a second question would stack on the first
+
+
+@pytest.mark.asyncio
+async def test_a_session_that_has_since_finished_is_sent_to(ui, monkeypatch):
+    """The row's status is from the last read, which may be minutes old."""
+    ui.rows[0].pane = "w1:p1"
+    ui.rows[0].status = "working"  # what the board last saw
+    monkeypatch.setattr(review, "agent_statuses", lambda: {"w1:p1": "idle"})
+    asked: list[str] = []
+    monkeypatch.setattr(review.ReviewApp, "ask",
+                        lambda self, view, one=None: asked.append(view.row.mr.key))
+    async with ui.run_test() as pilot:
+        await settled(ui, pilot)
+        await pilot.press("enter")
+        for _ in range(50):
+            if asked:
+                break
+            await pilot.pause(0.05)
+        assert asked == [ui.rows[0].mr.key]

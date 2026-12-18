@@ -1199,8 +1199,12 @@ class ReviewApp(WideKeys, App):
         if view.row.mr.resolved and not view.row.opened:
             self.go_to_session(view.row)
             return
-        if view.row.status == "working":
+        # Sending into a session mid-answer would stack a second question on
+        # the first, so nothing is sent — but the user still meant to go to
+        # it, and leaving them on the board was the key doing nothing again.
+        if self.status_now(view.row) == "working":
             self.notify(t("session_busy", key=view.row.pane), severity="warning")
+            self.go_to_session(view.row)
             return
         # Starting a session takes herdr the better part of a minute, and the
         # board would answer nothing in the meantime — long enough for a second
@@ -1271,6 +1275,19 @@ class ReviewApp(WideKeys, App):
         row.expanded = True
         self.call_from_thread(view.refresh_row)
         self.say(t("asked", iid=row.mr.iid))
+
+    def status_now(self, row: Row) -> str:
+        """The row's session status as herdr has it this moment.
+
+        The row carries the status from the last read of the board, which can
+        be minutes old: a session that has long since finished would turn the
+        key away, and one that started working since would be sent into.
+        """
+        statuses = agent_statuses()
+        if statuses is None or not row.pane:
+            return row.status
+        row.status = statuses.get(row.pane, "")
+        return row.status
 
     def live_pane(self, row: Row) -> str:
         """The row's session, or "" when the user has closed its tab.
