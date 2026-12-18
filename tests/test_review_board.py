@@ -1287,3 +1287,106 @@ def test_a_thread_you_wrote_last_costs_no_reaction_read():
     threads = gl.threads(mr())
     assert threads[0].waiting_on_me is False
     assert not [url for url, _ in gl.client.calls if "award_emoji" in url]
+
+
+# ---- opening any merge request ----
+
+PROJECTS = ("my-group/my-app", "my-group/other-app")
+
+
+def test_a_url_carries_its_project_and_number():
+    assert review.parse_mr(
+        "https://gitlab.example.com/my-group/my-app/-/merge_requests/412", PROJECTS
+    ) == ("my-group/my-app", 412)
+
+
+def test_a_url_is_read_whatever_follows_the_number():
+    """What the browser leaves in the bar when you are reading the diff."""
+    assert review.parse_mr(
+        "https://gitlab.example.com/my-group/sub/app/-/merge_requests/7/diffs", PROJECTS
+    ) == ("my-group/sub/app", 7)
+
+
+def test_a_bare_number_belongs_to_the_first_project():
+    assert review.parse_mr("412", PROJECTS) == ("my-group/my-app", 412)
+    assert review.parse_mr("!412", PROJECTS) == ("my-group/my-app", 412)
+
+
+def test_text_that_names_no_merge_request_is_refused():
+    for text in ("", "   ", "412 and 413", "https://gitlab.example.com/my-group/my-app"):
+        assert review.parse_mr(text, PROJECTS) is None
+
+
+def test_a_merge_request_read_by_number_knows_whether_it_is_yours():
+    gl = gitlab_with({"iid": 412, "title": "t", "source_branch": "ABC-1/x",
+                      "author": {"username": "you", "id": 7},
+                      "web_url": "https://gitlab.example.com/x/-/merge_requests/412"})
+    assert gl.one("my-group/my-app", 412).mine is True
+
+    gl = gitlab_with({"iid": 413, "title": "t", "source_branch": "ABC-2/x",
+                      "author": {"username": "sato_k", "id": 9},
+                      "web_url": "https://gitlab.example.com/x/-/merge_requests/413"})
+    opened = gl.one("my-group/my-app", 413)
+    assert opened.mine is False
+    assert opened.iid == 413
+
+
+def test_a_merge_request_you_went_to_find_keeps_its_own_heading():
+    """Even your own: you asked for it, so it sits where you can see it."""
+    assert review.row_group(review.Row(mr(mine=True), opened=True)) == "opened"
+    assert review.row_group(review.Row(mr(mine=True))) == "mine"
+    assert review.row_group(review.Row(mr(mine=False))) == "commented"
+
+
+@pytest.mark.asyncio
+async def test_g_asks_which_merge_request_and_escape_takes_it_back(ui_thread):
+    """The box is out of the way until it is asked for, so `o` stays `o`."""
+    async with ui_thread.run_test() as pilot:
+        await settled(ui_thread, pilot)
+        box = ui_thread.query_one("#goto", review.Input)
+        assert not box.has_class("asking")
+
+        await pilot.press("g")
+        await pilot.pause()
+        assert box.has_class("asking")
+        assert ui_thread.focused is box
+
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not box.has_class("asking")
+        assert isinstance(ui_thread.focused, review.Line)
+
+
+@pytest.mark.asyncio
+async def test_a_url_typed_into_the_box_is_kept_and_takes_the_cursor(ui_thread,
+                                                                    monkeypatch):
+    def load():
+        ui_thread.rows = [review.Row(mr(iid=412), opened=True)]
+        ui_thread.populate()
+
+    monkeypatch.setattr(ui_thread, "load", load)
+    async with ui_thread.run_test() as pilot:
+        await settled(ui_thread, pilot)
+        await pilot.press("g")
+        await pilot.pause()
+        ui_thread.query_one("#goto", review.Input).value = (
+            "https://gitlab.example.com/my-group/my-app/-/merge_requests/412"
+        )
+        await pilot.press("enter")
+        await pilot.pause()
+        await pilot.pause()
+        assert ui_thread.opened == [("my-group/my-app", 412)]
+        # The row it asked for is the one the keys now act on.
+        assert ui_thread.cursor == "my-group-my-app-412"
+
+
+@pytest.mark.asyncio
+async def test_an_empty_box_closes_without_asking_gitlab_for_anything(ui_thread):
+    async with ui_thread.run_test() as pilot:
+        await settled(ui_thread, pilot)
+        await pilot.press("g")
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert not ui_thread.query_one("#goto", review.Input).has_class("asking")
+    assert ui_thread.opened == []

@@ -309,6 +309,16 @@ MESSAGES: dict[str, dict[str, str]] = {
         "ja": "GitLab の取得に失敗しました: {detail}",
     },
     "section_mine": {"en": "Your merge requests", "ja": "自分の MR"},
+    "section_opened": {"en": "Merge requests you opened", "ja": "開いた MR"},
+    "open_mr": {"en": "Open a merge request", "ja": "MR を開く"},
+    "open_mr_prompt": {
+        "en": "Merge request URL, or its number",
+        "ja": "MR の URL か番号",
+    },
+    "open_mr_unreadable": {
+        "en": "Not a merge request URL or number: {text}",
+        "ja": "MR の URL か番号として読めません: {text}",
+    },
     "section_commented": {"en": "Merge requests you commented on", "ja": "コメントした MR"},
     # Column headings. Each must fit the width its column is padded to
     # (COLUMNS in review.py), or the heading pushes the rest out of line.
