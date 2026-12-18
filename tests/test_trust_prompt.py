@@ -105,5 +105,6 @@ def test_launch_does_not_wait_when_the_folder_is_already_trusted(monkeypatch):
     monkeypatch.setattr(board.subprocess, "run", fake)
     pane, session, resumed, sent = board.launch_claude(ISSUE, CFG, "desc")
     assert (pane, session, resumed, sent) == ("w1:p7", "sess-new", False, True)
-    assert ["tab", "focus"] not in fake.commands()
+    # The tab is raised as it is made, so the user watches Claude start.
+    assert ["tab", "focus"] in fake.commands()
     assert fake.prompts() == [board.initial_prompt(ISSUE, CFG, "desc")]

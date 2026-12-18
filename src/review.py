@@ -35,7 +35,7 @@ from textual import events, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Vertical, VerticalScroll
-from textual.widgets import Footer, Header, Static
+from textual.widgets import Footer, Header, Input, Static
 from textual.worker import Worker, WorkerState
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -187,6 +187,10 @@ class Row:
     pane: str = ""  # the session the board would send to ("" = none yet)
     status: str = ""  # that session's agent status
     temporary: bool = False  # whether that session is a throwaway for this MR
+    # Asked for by URL rather than found by a query. Kept apart on the board:
+    # a merge request you went looking for is neither yours nor one you have
+    # answered, and saying so under either heading would be a lie.
+    opened: bool = False
     expanded: bool = False
     # Read with the list, not when the row is opened: the badge is only
     # honest if it knows which discussions are really waiting on an answer.
@@ -260,8 +264,21 @@ class GitLab:
             if isinstance(m, dict) and not is_bot(m.get("author") or {})
         ]
 
+    def one(self, project: str, iid: int) -> MergeRequest:
+        """One merge request, whoever wrote it.
+
+        For a merge request the queries would never find: someone else's, on
+        a branch you have not touched. `mine` is read off the author, so the
+        board treats your own the same whichever way it reached the row.
+        """
+        raw = self._get(f"projects/{self._encoded(project)}/merge_requests/{iid}")
+        raw = raw if isinstance(raw, dict) else {}
+        author = (raw.get("author") or {}).get("id")
+        return self._mr(project, raw, mine=author == self.cfg.author_id)
+
     def threads(self, mr: MergeRequest) -> list[Thread]:
         """The unresolved discussions on one merge request, oldest first."""
+        pending: list[tuple[Thread, int]] = []  # threads waiting on a reaction read
         raw = self._get(
             f"projects/{self._encoded(mr.project)}/merge_requests/{mr.iid}/discussions",
             {"per_page": 100},
@@ -306,12 +323,6 @@ class GitLab:
             first = real[0]
             last = real[-1]
             waiting_on_me = (last.get("author") or {}).get("id") != self.cfg.author_id
-            # Reacting to what someone wrote is an answer without words: the
-            # turn is theirs again, so the row stops asking for a reply you
-            # have already given. One request, and only for the threads that
-            # would otherwise be yours.
-            if waiting_on_me and isinstance(last.get("id"), int):
-                waiting_on_me = not self.answered_by_reaction(mr, last["id"])
             author = str((last.get("author") or {}).get("username") or "")
             position = first.get("position") or {}
             line = position.get("new_line") or position.get("old_line")
@@ -330,6 +341,20 @@ class GitLab:
                     updated_at=str(last.get("created_at") or ""),
                 )
             )
+            # Reacting to what someone wrote is an answer without words, so
+            # the turn is theirs again. Read after the list rather than in
+            # it: this costs a request per thread, and a merge request with
+            # twenty of them would be twenty waits one after another, with
+            # `enter` sitting on them before it can open the session.
+            if waiting_on_me and isinstance(last.get("id"), int):
+                pending.append((out[-1], int(last["id"])))
+
+        def settle(item: tuple[Thread, int]) -> None:
+            thread, note_id = item
+            if self.answered_by_reaction(mr, note_id):
+                thread.waiting_on_me = False
+
+        in_parallel(settle, pending)
         return out
 
     def awards(self, mr: MergeRequest, note_id: int) -> list[dict]:
@@ -420,6 +445,24 @@ def read_review(mr: MergeRequest, thread: Thread) -> str:
         return ""
 
 
+def prompt_to_read(mr: MergeRequest) -> str:
+    """What the board sends about a merge request with nothing open on it.
+
+    A merge request you went and found is one you have been asked to read, so
+    the session starts from the diff rather than from a thread. Nothing is
+    written to a file: with no thread to hang it under the board has nowhere
+    to show it, and the reading belongs in the session's own tab.
+    """
+    return "\n".join([
+        f"{mr.author} さんの MR !{mr.iid} をレビューしてください。",
+        "未解決のコメントはないので、差分から読んでください。",
+        f"差分は glab mr diff {mr.iid} -R {mr.project} で取れます。",
+        "気づいた点はこのセッションに書いてください。MR への投稿はしないでください。",
+        "",
+        f"MR: {mr.url}",
+    ])
+
+
 def prompt_for(mr: MergeRequest, threads: list[Thread]) -> str:
     """What the board sends to a session about one merge request's threads.
 
@@ -469,6 +512,34 @@ def load_mr_sessions() -> dict[str, str]:
 
 def temp_label(mr: MergeRequest) -> str:
     return f"mr-!{mr.iid}"
+
+
+MR_URL = re.compile(r"(?P<project>[^?#]+?)/-/merge_requests/(?P<iid>\d+)")
+
+
+def parse_mr(text: str, projects: tuple[str, ...]) -> tuple[str, int] | None:
+    """The project and number that a typed merge request stands for.
+
+    A URL carries both, so one can be pasted straight from the browser. A
+    bare number carries only the number, and is read as the first project of
+    the config: nothing in `4367` says which project it belongs to, and the
+    first is the one the user put first. None when the text is neither.
+    """
+    text = text.strip()
+    # The host first, or it would be read as the head of the project path.
+    path = re.sub(r"^[a-z]+://[^/]+", "", text)
+    if (found := MR_URL.search(path)) is not None:
+        return found.group("project").strip("/"), int(found.group("iid"))
+    if (found := re.fullmatch(r"!?(\d+)", text)) is not None and projects:
+        return projects[0], int(found.group(1))
+    return None
+
+
+def row_group(row: Row) -> str:
+    """Which heading a row belongs under."""
+    if row.opened:
+        return "opened"
+    return "mine" if row.mr.mine else "commented"
 
 
 def age(iso: str) -> str:
@@ -752,6 +823,10 @@ class ReviewApp(WideKeys, App):
     /* A line of its own above the board, so the rows do not move when the
        circle appears and the board keeps its full height either way. */
     #spinner {{ height: 1; padding: 0 1; color: $accent; }}
+    /* Out of the way until `g` asks for it, so the one-letter keys keep
+       working: an Input takes every character key while it has the focus. */
+    #goto {{ display: none; }}
+    #goto.asking {{ display: block; }}
     .section {{ color: $accent; margin: 1 0 0 0; }}
     .columns {{ color: $text-muted; }}
     """
@@ -761,6 +836,8 @@ class ReviewApp(WideKeys, App):
         Binding("j", "scroll_body(1)", t("scroll_body"), show=False),
         Binding("k", "scroll_body(-1)", t("scroll_body"), show=False),
         Binding("o", "open_browser", t("open_browser")),
+        Binding("g", "open_mr", t("open_mr")),
+        Binding("escape", "cancel_mr", "", show=False),
         Binding("r", "refresh", t("refresh")),
         Binding("x", "close_temp", t("close_temp_sessions")),
         Binding("q", "quit", t("quit")),
@@ -778,12 +855,17 @@ class ReviewApp(WideKeys, App):
         self.rows: list[Row] = []
         self.asking: set[str] = set()  # merge requests a worker is busy with
         self.cursor = ""  # the merge request the keys act on
+        # The merge requests asked for by URL, kept for as long as the board
+        # is up: `r` reads them again with the rest rather than dropping the
+        # one the user just went to find.
+        self.opened: list[tuple[str, int]] = []
         self.frame = 0  # which turn of the spinner is on screen
 
     def compose(self) -> ComposeResult:
         yield Header()
         yield Static("", id="spinner")
         yield VerticalScroll(id="rows")
+        yield Input(placeholder=t("open_mr_prompt"), id="goto")
         yield Footer()
 
     def on_ready(self) -> None:
@@ -816,6 +898,14 @@ class ReviewApp(WideKeys, App):
                 self.say(t("gitlab_failed", detail=str(e)[:120]), severity="error")
                 continue
             rows += [Row(mr) for mr in mine + commented]
+        for project, iid in self.opened:
+            # Already found by a query: it keeps the heading it earned there.
+            if any(r.mr.project == project and r.mr.iid == iid for r in rows):
+                continue
+            try:
+                rows.append(Row(self.gitlab.one(project, iid), opened=True))
+            except httpx.HTTPError as e:
+                self.say(t("gitlab_failed", detail=str(e)[:120]), severity="error")
         self.rows = rows
         self.read_threads()
         self.annotate()
@@ -891,8 +981,10 @@ class ReviewApp(WideKeys, App):
         was_on = self.cursor
         container = self.query_one("#rows", VerticalScroll)
         container.remove_children()
-        for mine, title in ((True, t("section_mine")), (False, t("section_commented"))):
-            group = [r for r in self.rows if r.mr.mine is mine]
+        for name, title in (("opened", t("section_opened")),
+                            ("mine", t("section_mine")),
+                            ("commented", t("section_commented"))):
+            group = [r for r in self.rows if row_group(r) == name]
             if not group:
                 continue
             container.mount(Static(title, classes="section"))
@@ -1032,6 +1124,48 @@ class ReviewApp(WideKeys, App):
         if isinstance(event.widget, Line):
             self.cursor = event.widget.key
 
+    def action_open_mr(self) -> None:
+        """Ask which merge request to open, in the box at the foot."""
+        box = self.query_one("#goto", Input)
+        box.value = ""
+        box.add_class("asking")
+        box.focus()
+
+    def action_cancel_mr(self) -> None:
+        """Put the box away, leaving the board as it was."""
+        if self.query_one("#goto", Input).has_class("asking"):
+            self.close_mr_box()
+
+    def close_mr_box(self) -> None:
+        """Hide the box and hand the keys back to the rows.
+
+        The focus has to be moved on: a hidden widget keeps it otherwise, and
+        the board would answer no key at all.
+        """
+        box = self.query_one("#goto", Input)
+        box.remove_class("asking")
+        box.value = ""
+        self.restore_focus(self.cursor)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        """Read the merge request that was typed, and put it on the board."""
+        text = event.value
+        self.close_mr_box()
+        if not text.strip():
+            return  # changed their mind: the box closes, nothing is said
+        found = parse_mr(text, self.cfg.gitlab.projects)
+        if found is None:
+            self.notify(t("open_mr_unreadable", text=text.strip()[:60]),
+                        severity="error")
+            return
+        project, iid = found
+        if found not in self.opened:
+            self.opened.append(found)
+        # Where the cursor lands once the board comes back, so the merge
+        # request asked for is the one the keys act on.
+        self.cursor = f"{project.replace('/', '-')}-{iid}"
+        self.load()
+
     def action_open_browser(self) -> None:
         """Open what the cursor is on: the thread itself, or the merge request."""
         line = self.current
@@ -1059,11 +1193,18 @@ class ReviewApp(WideKeys, App):
         view = self.current_row
         if view is None:
             return
-        if view.row.mr.resolved:
+        # A merge request you went and found is one you mean to read, so the
+        # key starts a session on it even with nothing open. Everywhere else
+        # a settled row has nothing to send, and only brings its session up.
+        if view.row.mr.resolved and not view.row.opened:
             self.go_to_session(view.row)
             return
-        if view.row.status == "working":
+        # Sending into a session mid-answer would stack a second question on
+        # the first, so nothing is sent — but the user still meant to go to
+        # it, and leaving them on the board was the key doing nothing again.
+        if self.status_now(view.row) == "working":
             self.notify(t("session_busy", key=view.row.pane), severity="warning")
+            self.go_to_session(view.row)
             return
         # Starting a session takes herdr the better part of a minute, and the
         # board would answer nothing in the meantime — long enough for a second
@@ -1098,17 +1239,25 @@ class ReviewApp(WideKeys, App):
             threads = self.threads_of(row)
             if threads:
                 row.threads = threads
-        if not threads:
+        if not threads and not row.opened:
             self.say(t("no_open_threads", iid=row.mr.iid))
             return
         REVIEWS_DIR.mkdir(parents=True, exist_ok=True)
-        prompt = prompt_for(row.mr, threads)
+        prompt = prompt_for(row.mr, threads) if threads else prompt_to_read(row.mr)
         # A session that is already there is sent to; one that is not is
         # started with the prompt as its first message, so the two paths
         # differ only in whether a tab has to be made first.
-        existing = bool(row.pane)
+
+        existing = bool(self.live_pane(row))
         try:
             if existing:
+                # The tab comes up before the prompt is sent, not after:
+                # `send_prompt` waits for the agent to take it, and that wait
+                # is seconds of a board that looks like it did nothing. The
+                # user was heading for the session either way, so they watch
+                # the prompt arrive instead. A session being started needs no
+                # such care — its tab takes focus the moment it is made.
+                self.focus_session(row.pane)
                 send_prompt(row.pane, prompt)
             elif not self.open_session(row, prompt):
                 return
@@ -1126,13 +1275,33 @@ class ReviewApp(WideKeys, App):
         row.expanded = True
         self.call_from_thread(view.refresh_row)
         self.say(t("asked", iid=row.mr.iid))
-        # The reading is written in the session, so that is where the user
-        # wants to be. A session that had to be started is already in front of
-        # them (its tab takes focus as it is made); only an existing one has
-        # to be brought up, and only right away — pulling them back a minute
-        # later would yank them out of wherever they had moved on to.
-        if existing:
-            self.focus_session(row.pane)
+
+    def status_now(self, row: Row) -> str:
+        """The row's session status as herdr has it this moment.
+
+        The row carries the status from the last read of the board, which can
+        be minutes old: a session that has long since finished would turn the
+        key away, and one that started working since would be sent into.
+        """
+        statuses = agent_statuses()
+        if statuses is None or not row.pane:
+            return row.status
+        row.status = statuses.get(row.pane, "")
+        return row.status
+
+    def live_pane(self, row: Row) -> str:
+        """The row's session, or "" when the user has closed its tab.
+
+        A row keeps the pane it was given until the next read of the board, so
+        a session closed since then still looks live: the key sends into a
+        pane that is gone and answers "could not send" rather than starting
+        the session again. `None` is not an empty list of agents — herdr
+        itself failed — and a recorded pane is not thrown away on that.
+        """
+        statuses = agent_statuses()
+        if row.pane and statuses is not None and row.pane not in statuses:
+            row.pane = ""
+        return row.pane
 
     @work(thread=True)
     def go_to_session(self, row: Row) -> None:
@@ -1141,7 +1310,7 @@ class ReviewApp(WideKeys, App):
         Off the UI thread because it shells out to herdr twice, and a
         board that stops answering keys mid-jump is worse than a slow one.
         """
-        if not row.pane:
+        if not self.live_pane(row):
             self.say(t("no_session", iid=row.mr.iid))
             return
         self.focus_session(row.pane)

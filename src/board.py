@@ -309,6 +309,16 @@ MESSAGES: dict[str, dict[str, str]] = {
         "ja": "GitLab の取得に失敗しました: {detail}",
     },
     "section_mine": {"en": "Your merge requests", "ja": "自分の MR"},
+    "section_opened": {"en": "Merge requests you opened", "ja": "開いた MR"},
+    "open_mr": {"en": "Open a merge request", "ja": "MR を開く"},
+    "open_mr_prompt": {
+        "en": "Merge request URL, or its number",
+        "ja": "MR の URL か番号",
+    },
+    "open_mr_unreadable": {
+        "en": "Not a merge request URL or number: {text}",
+        "ja": "MR の URL か番号として読めません: {text}",
+    },
     "section_commented": {"en": "Merge requests you commented on", "ja": "コメントした MR"},
     # Column headings. Each must fit the width its column is padded to
     # (COLUMNS in review.py), or the heading pushes the rest out of line.
@@ -1516,13 +1526,19 @@ def launch_agent_tab(label: str, cwd: str, prompt: str, *, name_base: str,
     env_args: list[str] = []
     for key, value in (env or {}).items():
         env_args += ["--env", f"{key}={value}"]
-    # The tab takes focus as it is made, not once the prompt has landed:
-    # bringing a session up takes the better part of a minute, and watching it
-    # start beats staring at a board that says nothing is happening.
     tab = herdr("tab", "create", "--cwd", cwd, "--label", label, *env_args)
     pane_id = find_key(tab, "active_pane_id") or find_key(tab, "pane_id")
     if not pane_id:
         raise RuntimeError(t("no_pane_id", data=tab))
+    # Shown the moment it exists, rather than once Claude is up and the prompt
+    # has landed: bringing a session up takes the better part of a minute, and
+    # watching it start beats a board that looks like the key did nothing. A
+    # tab that cannot be raised is still a tab — the session goes on in it.
+    if front := find_key(tab, "tab_id"):
+        try:
+            herdr("tab", "focus", str(front))
+        except (subprocess.CalledProcessError, OSError):
+            pass
     try:
         agent_name = f"{name_base.lower()}-{str(pane_id).split(':')[-1].lower()}"
         resumed = False

@@ -1190,6 +1190,7 @@ async def test_a_settled_merge_request_still_takes_you_to_its_session(ui, monkey
     """`enter` on a settled row used to answer nothing, which reads as broken."""
     ui.rows[0].mr.resolved = True
     ui.rows[0].pane = "w1:p1"
+    monkeypatch.setattr(review, "agent_statuses", lambda: {"w1:p1": "idle"})
     asked: list[str] = []
     went: list[str] = []
     monkeypatch.setattr(review.ReviewApp, "ask", lambda self, view: asked.append(view.row.mr.key))
@@ -1287,3 +1288,252 @@ def test_a_thread_you_wrote_last_costs_no_reaction_read():
     threads = gl.threads(mr())
     assert threads[0].waiting_on_me is False
     assert not [url for url, _ in gl.client.calls if "award_emoji" in url]
+
+
+# ---- opening any merge request ----
+
+PROJECTS = ("my-group/my-app", "my-group/other-app")
+
+
+def test_a_url_carries_its_project_and_number():
+    assert review.parse_mr(
+        "https://gitlab.example.com/my-group/my-app/-/merge_requests/412", PROJECTS
+    ) == ("my-group/my-app", 412)
+
+
+def test_a_url_is_read_whatever_follows_the_number():
+    """What the browser leaves in the bar when you are reading the diff."""
+    assert review.parse_mr(
+        "https://gitlab.example.com/my-group/sub/app/-/merge_requests/7/diffs", PROJECTS
+    ) == ("my-group/sub/app", 7)
+
+
+def test_a_bare_number_belongs_to_the_first_project():
+    assert review.parse_mr("412", PROJECTS) == ("my-group/my-app", 412)
+    assert review.parse_mr("!412", PROJECTS) == ("my-group/my-app", 412)
+
+
+def test_text_that_names_no_merge_request_is_refused():
+    for text in ("", "   ", "412 and 413", "https://gitlab.example.com/my-group/my-app"):
+        assert review.parse_mr(text, PROJECTS) is None
+
+
+def test_a_merge_request_read_by_number_knows_whether_it_is_yours():
+    gl = gitlab_with({"iid": 412, "title": "t", "source_branch": "ABC-1/x",
+                      "author": {"username": "you", "id": 7},
+                      "web_url": "https://gitlab.example.com/x/-/merge_requests/412"})
+    assert gl.one("my-group/my-app", 412).mine is True
+
+    gl = gitlab_with({"iid": 413, "title": "t", "source_branch": "ABC-2/x",
+                      "author": {"username": "sato_k", "id": 9},
+                      "web_url": "https://gitlab.example.com/x/-/merge_requests/413"})
+    opened = gl.one("my-group/my-app", 413)
+    assert opened.mine is False
+    assert opened.iid == 413
+
+
+def test_a_merge_request_you_went_to_find_keeps_its_own_heading():
+    """Even your own: you asked for it, so it sits where you can see it."""
+    assert review.row_group(review.Row(mr(mine=True), opened=True)) == "opened"
+    assert review.row_group(review.Row(mr(mine=True))) == "mine"
+    assert review.row_group(review.Row(mr(mine=False))) == "commented"
+
+
+@pytest.mark.asyncio
+async def test_g_asks_which_merge_request_and_escape_takes_it_back(ui_thread):
+    """The box is out of the way until it is asked for, so `o` stays `o`."""
+    async with ui_thread.run_test() as pilot:
+        await settled(ui_thread, pilot)
+        box = ui_thread.query_one("#goto", review.Input)
+        assert not box.has_class("asking")
+
+        await pilot.press("g")
+        await pilot.pause()
+        assert box.has_class("asking")
+        assert ui_thread.focused is box
+
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not box.has_class("asking")
+        assert isinstance(ui_thread.focused, review.Line)
+
+
+@pytest.mark.asyncio
+async def test_a_url_typed_into_the_box_is_kept_and_takes_the_cursor(ui_thread,
+                                                                    monkeypatch):
+    def load():
+        ui_thread.rows = [review.Row(mr(iid=412), opened=True)]
+        ui_thread.populate()
+
+    monkeypatch.setattr(ui_thread, "load", load)
+    async with ui_thread.run_test() as pilot:
+        await settled(ui_thread, pilot)
+        await pilot.press("g")
+        await pilot.pause()
+        ui_thread.query_one("#goto", review.Input).value = (
+            "https://gitlab.example.com/my-group/my-app/-/merge_requests/412"
+        )
+        await pilot.press("enter")
+        await pilot.pause()
+        await pilot.pause()
+        assert ui_thread.opened == [("my-group/my-app", 412)]
+        # The row it asked for is the one the keys now act on.
+        assert ui_thread.cursor == "my-group-my-app-412"
+
+
+@pytest.mark.asyncio
+async def test_an_empty_box_closes_without_asking_gitlab_for_anything(ui_thread):
+    async with ui_thread.run_test() as pilot:
+        await settled(ui_thread, pilot)
+        await pilot.press("g")
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert not ui_thread.query_one("#goto", review.Input).has_class("asking")
+    assert ui_thread.opened == []
+
+
+@pytest.mark.asyncio
+async def test_a_settled_merge_request_you_went_to_find_is_still_sent(ui, monkeypatch):
+    """You opened it to have it read, so `enter` reads it rather than hunting
+    for a session that was never started."""
+    ui.rows[0].mr.resolved = True
+    ui.rows[0].opened = True
+    ui.rows[0].pane = ""
+    asked: list[str] = []
+    went: list[str] = []
+    monkeypatch.setattr(review.ReviewApp, "ask",
+                        lambda self, view, one=None: asked.append(view.row.mr.key))
+    monkeypatch.setattr(review.ReviewApp, "focus_session",
+                        lambda self, pane: went.append(pane))
+    async with ui.run_test() as pilot:
+        await settled(ui, pilot)
+        await pilot.press("enter")
+        for _ in range(50):
+            if asked:
+                break
+            await pilot.pause(0.05)
+        assert asked == [ui.rows[0].mr.key]
+        assert went == []
+
+
+def test_a_merge_request_with_nothing_open_is_sent_as_a_diff_to_read():
+    prompt = review.prompt_to_read(mr(iid=4179, author="sato_k"))
+    assert "!4179" in prompt
+    assert "glab mr diff 4179 -R my-group/my-app" in prompt
+    assert mr().url in prompt
+
+
+def test_an_existing_session_is_brought_up_before_the_prompt_is_sent(monkeypatch):
+    """Sending waits on the agent, and that wait was a board doing nothing."""
+    app = app_with(monkeypatch, statuses={"w1:p1": "idle"})
+    row = review.Row(mr(iid=412), pane="w1:p1")
+    row.threads = [review.Thread(id="abc123", author="sato_k", body="why?")]
+    app.rows = [row]
+    order: list[str] = []
+    monkeypatch.setattr(review.ReviewApp, "focus_session",
+                        lambda self, pane: order.append(f"focus {pane}"))
+    monkeypatch.setattr(review, "send_prompt",
+                        lambda pane, prompt: order.append(f"send {pane}"))
+    monkeypatch.setattr(review.ReviewApp, "threads_of", lambda self, r: r.threads)
+    monkeypatch.setattr(review.ReviewApp, "say", lambda self, m, severity="information": None)
+
+    view = review.RowView(row)
+    monkeypatch.setattr(view, "refresh_row", lambda: None)
+    monkeypatch.setattr(app, "call_from_thread", lambda fn, *a: fn(*a))
+    app._ask(view, None)
+
+    assert order == ["focus w1:p1", "send w1:p1"]
+
+
+def test_a_session_whose_tab_was_closed_is_started_again(monkeypatch):
+    """Sending into a pane that is gone answered "could not send"."""
+    app = app_with(monkeypatch, statuses={})  # the tab was closed
+    row = review.Row(mr(iid=412), pane="w1:p1")
+    row.threads = [review.Thread(id="abc123", author="sato_k", body="why?")]
+    app.rows = [row]
+    started: list[str] = []
+    monkeypatch.setattr(review, "send_prompt",
+                        lambda pane, prompt: started.append(f"send {pane}"))
+    monkeypatch.setattr(review.ReviewApp, "open_session",
+                        lambda self, r, prompt: started.append("start") or "w1:p9")
+    monkeypatch.setattr(review.ReviewApp, "threads_of", lambda self, r: r.threads)
+    monkeypatch.setattr(review.ReviewApp, "say", lambda self, m, severity="information": None)
+
+    view = review.RowView(row)
+    monkeypatch.setattr(view, "refresh_row", lambda: None)
+    monkeypatch.setattr(app, "call_from_thread", lambda fn, *a: fn(*a))
+    app._ask(view, None)
+
+    assert started == ["start"]
+    assert row.pane == ""
+
+
+def test_a_session_is_kept_when_herdr_itself_cannot_be_asked(monkeypatch):
+    """None is not "no agents": the record stands rather than being dropped."""
+    app = app_with(monkeypatch, statuses=None)
+    row = review.Row(mr(iid=412), pane="w1:p1")
+    assert app.live_pane(row) == "w1:p1"
+
+
+def test_the_new_tab_is_brought_up_before_claude_is_started(monkeypatch):
+    """The wait is Claude starting; the tab should be in front for it."""
+    calls: list[tuple[str, ...]] = []
+
+    def fake_herdr(*args):
+        calls.append(args)
+        if args[:2] == ("tab", "create"):
+            return {"tab_id": "w1:t9", "active_pane_id": "w1:p9"}
+        return {}
+
+    monkeypatch.setattr(board, "herdr", fake_herdr)
+    monkeypatch.setattr(board, "start_claude", lambda *a: calls.append(("start_claude",)) or {})
+    monkeypatch.setattr(board, "awaiting_trust", lambda pane: False)
+    monkeypatch.setattr(board, "send_prompt", lambda pane, prompt: calls.append(("send",)))
+
+    board.launch_agent_tab("mr-!412", "/tmp", "read this", name_base="mr-412")
+
+    order = [c[:2] for c in calls]
+    assert order.index(("tab", "focus")) < order.index(("start_claude",))
+
+
+@pytest.mark.asyncio
+async def test_a_busy_session_still_takes_you_to_it(ui, monkeypatch):
+    """Nothing can be sent mid-answer, but the tab is where you were going."""
+    ui.rows[0].pane = "w1:p1"
+    ui.rows[0].status = "working"
+    monkeypatch.setattr(review, "agent_statuses", lambda: {"w1:p1": "working"})
+    asked: list[str] = []
+    went: list[str] = []
+    monkeypatch.setattr(review.ReviewApp, "ask",
+                        lambda self, view, one=None: asked.append(view.row.mr.key))
+    monkeypatch.setattr(review.ReviewApp, "focus_session",
+                        lambda self, pane: went.append(pane))
+    async with ui.run_test() as pilot:
+        await settled(ui, pilot)
+        await pilot.press("enter")
+        for _ in range(50):
+            if went:
+                break
+            await pilot.pause(0.05)
+        assert went == ["w1:p1"]
+        assert asked == []  # a second question would stack on the first
+
+
+@pytest.mark.asyncio
+async def test_a_session_that_has_since_finished_is_sent_to(ui, monkeypatch):
+    """The row's status is from the last read, which may be minutes old."""
+    ui.rows[0].pane = "w1:p1"
+    ui.rows[0].status = "working"  # what the board last saw
+    monkeypatch.setattr(review, "agent_statuses", lambda: {"w1:p1": "idle"})
+    asked: list[str] = []
+    monkeypatch.setattr(review.ReviewApp, "ask",
+                        lambda self, view, one=None: asked.append(view.row.mr.key))
+    async with ui.run_test() as pilot:
+        await settled(ui, pilot)
+        await pilot.press("enter")
+        for _ in range(50):
+            if asked:
+                break
+            await pilot.pause(0.05)
+        assert asked == [ui.rows[0].mr.key]

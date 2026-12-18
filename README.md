@@ -434,6 +434,16 @@ after it does — a thread nobody opened is not on screen to show one.
 - `x` closes throwaway sessions whose merge request has nothing open left
 - `o` opens a browser on what the cursor is on — the thread itself from a
   thread's row, the merge request from its own — and `r` fetches again
+- `g` asks for a merge request the queries would never find: someone else's,
+  on a branch you have not touched. A box opens at the foot of the board and
+  takes a URL pasted from the browser, or a bare number, which is read as the
+  first project of `projects`. The merge request lands under a heading of its
+  own, since it is neither yours nor one you have answered, and stays there
+  through `r` for as long as the board is up. `Escape` puts the box away
+- `Enter` on one of those starts a session even when nothing is open on it:
+  you went and found it to have it read, so the session is sent the diff to
+  read rather than threads to answer. Elsewhere a settled row still has
+  nothing to send, and only brings its session up
 
 The board itself calls no model: it collects, shows, and hands over. Claude
 reads and writes; you decide and post.
