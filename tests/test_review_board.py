@@ -1474,3 +1474,24 @@ def test_a_session_is_kept_when_herdr_itself_cannot_be_asked(monkeypatch):
     app = app_with(monkeypatch, statuses=None)
     row = review.Row(mr(iid=412), pane="w1:p1")
     assert app.live_pane(row) == "w1:p1"
+
+
+def test_the_new_tab_is_brought_up_before_claude_is_started(monkeypatch):
+    """The wait is Claude starting; the tab should be in front for it."""
+    calls: list[tuple[str, ...]] = []
+
+    def fake_herdr(*args):
+        calls.append(args)
+        if args[:2] == ("tab", "create"):
+            return {"tab_id": "w1:t9", "active_pane_id": "w1:p9"}
+        return {}
+
+    monkeypatch.setattr(board, "herdr", fake_herdr)
+    monkeypatch.setattr(board, "start_claude", lambda *a: calls.append(("start_claude",)) or {})
+    monkeypatch.setattr(board, "awaiting_trust", lambda pane: False)
+    monkeypatch.setattr(board, "send_prompt", lambda pane, prompt: calls.append(("send",)))
+
+    board.launch_agent_tab("mr-!412", "/tmp", "read this", name_base="mr-412")
+
+    order = [c[:2] for c in calls]
+    assert order.index(("tab", "focus")) < order.index(("start_claude",))

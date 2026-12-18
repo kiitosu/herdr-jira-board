@@ -1526,13 +1526,19 @@ def launch_agent_tab(label: str, cwd: str, prompt: str, *, name_base: str,
     env_args: list[str] = []
     for key, value in (env or {}).items():
         env_args += ["--env", f"{key}={value}"]
-    # The tab takes focus as it is made, not once the prompt has landed:
-    # bringing a session up takes the better part of a minute, and watching it
-    # start beats staring at a board that says nothing is happening.
     tab = herdr("tab", "create", "--cwd", cwd, "--label", label, *env_args)
     pane_id = find_key(tab, "active_pane_id") or find_key(tab, "pane_id")
     if not pane_id:
         raise RuntimeError(t("no_pane_id", data=tab))
+    # Shown the moment it exists, rather than once Claude is up and the prompt
+    # has landed: bringing a session up takes the better part of a minute, and
+    # watching it start beats a board that looks like the key did nothing. A
+    # tab that cannot be raised is still a tab — the session goes on in it.
+    if front := find_key(tab, "tab_id"):
+        try:
+            herdr("tab", "focus", str(front))
+        except (subprocess.CalledProcessError, OSError):
+            pass
     try:
         agent_name = f"{name_base.lower()}-{str(pane_id).split(':')[-1].lower()}"
         resumed = False
