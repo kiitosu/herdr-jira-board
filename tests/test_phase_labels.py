@@ -168,9 +168,13 @@ def multi_app(monkeypatch):
 
 
 async def wait_for_cards(app, pilot):
+    """Wait until the cards are mounted and the board has stopped adding more."""
+    seen = -1
     for _ in range(50):
-        if list(app.query(board.Card)):
+        count = len(app.query(board.Card))
+        if count and count == seen:
             return
+        seen = count
         await pilot.pause(0.05)
     raise AssertionError("cards never appeared")
 

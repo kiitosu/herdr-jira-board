@@ -103,7 +103,26 @@ def app(monkeypatch):
     monkeypatch.setattr(board.Config, "load", classmethod(lambda cls, path=None: cfg))
     monkeypatch.setattr(board.Jira, "search", lambda self: list(ISSUES))
     monkeypatch.setattr(board, "agent_statuses", lambda: {})
+    # The badge tick re-renders every card, and the layout that follows clamps
+    # the footer's scroll back to nothing. A tick landing mid-test made the
+    # footer cases fail perhaps one run in two.
+    monkeypatch.setattr(board.BoardApp, "update_badges", lambda self: None)
     return board.BoardApp()
+
+
+async def settled_footer(app, pilot):
+    """The footer, once nothing is left that would rebuild it.
+
+    Textual rebuilds the footer whenever the focused widget's bindings change,
+    and a rebuild puts its scroll back to nothing. The board focuses a card a
+    refresh after the cards mount, so a test that scrolls before that lands
+    finds its scroll undone.
+    """
+    await wait_for(pilot, lambda: isinstance(app.focused, board.Card))
+    footer = app.query_one(board.BoardFooter)
+    await wait_for(pilot, lambda: footer.max_scroll_x > 0)
+    await pilot.pause()
+    return footer
 
 
 async def wait_for(pilot, predicate):
@@ -152,9 +171,7 @@ async def test_question_mark_opens_the_key_list_and_closes_it_again(app):
 @pytest.mark.asyncio
 async def test_shift_arrows_slide_a_footer_that_does_not_fit(app):
     async with app.run_test(size=(40, 20)) as pilot:
-        await wait_for(pilot, lambda: list(app.query(board.Card)))
-        footer = app.query_one(board.BoardFooter)
-        await wait_for(pilot, lambda: footer.max_scroll_x > 0)
+        footer = await settled_footer(app, pilot)
 
         await pilot.press("shift+right")
         await wait_for(pilot, lambda: footer.scroll_x > 0)
@@ -166,9 +183,7 @@ async def test_shift_arrows_slide_a_footer_that_does_not_fit(app):
 @pytest.mark.asyncio
 async def test_the_arrows_beside_the_footer_slide_it(app):
     async with app.run_test(size=(40, 20)) as pilot:
-        await wait_for(pilot, lambda: list(app.query(board.Card)))
-        footer = app.query_one(board.BoardFooter)
-        await wait_for(pilot, lambda: footer.max_scroll_x > 0)
+        footer = await settled_footer(app, pilot)
 
         await pilot.click("#footer-right")
         await wait_for(pilot, lambda: footer.scroll_x > 0)
@@ -188,10 +203,7 @@ async def test_the_wheel_over_the_footer_slides_it_too(app):
     from textual import events
 
     async with app.run_test(size=(40, 20)) as pilot:
-        await wait_for(pilot, lambda: list(app.query(board.Card)))
-        footer = app.query_one(board.BoardFooter)
-        # The footer has to be laid out before it has anywhere to scroll to.
-        await wait_for(pilot, lambda: footer.max_scroll_x > 0)
+        footer = await settled_footer(app, pilot)
 
         footer.post_message(wheel(footer, events.MouseScrollDown))
         await wait_for(pilot, lambda: footer.scroll_x > 0)
