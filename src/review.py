@@ -132,7 +132,8 @@ class Thread:
     mine: bool = False
     # Whose turn it is: nobody has answered since someone else wrote. Taken
     # from who wrote last, which is the one rule that holds on your own merge
-    # requests and on other people's alike.
+    # requests and on other people's alike, except that a reaction of yours
+    # counts as the answer.
     waiting_on_me: bool = False
     expanded: bool = False
     asked_at: str = ""  # when the board last sent it; "" = never this run
@@ -304,6 +305,13 @@ class GitLab:
                 continue
             first = real[0]
             last = real[-1]
+            waiting_on_me = (last.get("author") or {}).get("id") != self.cfg.author_id
+            # Reacting to what someone wrote is an answer without words: the
+            # turn is theirs again, so the row stops asking for a reply you
+            # have already given. One request, and only for the threads that
+            # would otherwise be yours.
+            if waiting_on_me and isinstance(last.get("id"), int):
+                waiting_on_me = not self.answered_by_reaction(mr, last["id"])
             author = str((last.get("author") or {}).get("username") or "")
             position = first.get("position") or {}
             line = position.get("new_line") or position.get("old_line")
@@ -315,7 +323,7 @@ class GitLab:
                     path=str(position.get("new_path") or position.get("old_path") or ""),
                     line=int(line) if isinstance(line, int) else None,
                     mine=(first.get("author") or {}).get("id") == self.cfg.author_id,
-                    waiting_on_me=(last.get("author") or {}).get("id") != self.cfg.author_id,
+                    waiting_on_me=waiting_on_me,
                     note_ids=tuple(
                         n["id"] for n in real if isinstance(n.get("id"), int)
                     ),
@@ -324,34 +332,51 @@ class GitLab:
             )
         return out
 
+    def awards(self, mr: MergeRequest, note_id: int) -> list[dict]:
+        """The reactions on one comment; empty when the read fails.
+
+        This GitLab serves award emoji per comment and nowhere else: not on
+        the discussions list, and not on GraphQL's Note either, so every
+        reaction the board reads costs its own request. A comment that will
+        not answer is read as no reactions rather than taking down the rest.
+        """
+        try:
+            raw = self._get(
+                f"projects/{self._encoded(mr.project)}/merge_requests/"
+                f"{mr.iid}/notes/{note_id}/award_emoji",
+                {"per_page": 100},
+            )
+        except httpx.HTTPError:
+            return []
+        if not isinstance(raw, list):
+            return []
+        return [a for a in raw if isinstance(a, dict)]
+
+    def answered_by_reaction(self, mr: MergeRequest, note_id: int) -> bool:
+        """Whether you reacted to a comment, which is an answer without words.
+
+        Any emoji counts. 👍 is the usual one, but 👀 and 🙏 close a point
+        just as plainly, and reading only one of them would leave the row
+        waiting on an answer you have already given.
+        """
+        return any(
+            (award.get("user") or {}).get("id") == self.cfg.author_id
+            for award in self.awards(mr, note_id)
+        )
+
     def thumbs(self, mr: MergeRequest, thread: Thread) -> int:
         """How many 👍 a thread carries, counted over its comments.
 
-        This GitLab serves award emoji per comment and nowhere else: not on
-        the discussions list, and not on GraphQL's Note either. So it is one
-        request per comment, and the board only pays it for a merge request
-        somebody has opened — a thread nobody opened shows no count, so
-        counting it at every refresh bought nothing. A comment that will not
-        answer is read as nothing rather than losing the whole count.
+        One request per comment, so the board only pays it for a merge
+        request somebody has opened — a thread nobody opened shows no count,
+        so counting it at every refresh bought nothing.
         """
-        total = 0
-        for note_id in thread.note_ids:
-            try:
-                raw = self._get(
-                    f"projects/{self._encoded(mr.project)}/merge_requests/"
-                    f"{mr.iid}/notes/{note_id}/award_emoji",
-                    {"per_page": 100},
-                )
-            except httpx.HTTPError:
-                continue
-            if not isinstance(raw, list):
-                continue
-            total += sum(
-                1
-                for award in raw
-                if isinstance(award, dict) and award.get("name") == "thumbsup"
-            )
-        return total
+        return sum(
+            1
+            for note_id in thread.note_ids
+            for award in self.awards(mr, note_id)
+            if award.get("name") == "thumbsup"
+        )
 
     def _mr(self, project: str, raw: dict, *, mine: bool) -> MergeRequest:
         return MergeRequest(
