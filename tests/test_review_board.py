@@ -147,6 +147,27 @@ class FakeClient:
         return FakeResponse(self.payload)
 
 
+class ReactingClient(FakeClient):
+    """A GitLab whose comments carry reactions, keyed by comment id."""
+
+    def __init__(self, payload, reactions):
+        super().__init__(payload)
+        self.reactions = reactions
+
+    def get(self, url, params=None):
+        self.calls.append((url, params))
+        if "award_emoji" in url:
+            note_id = int(url.split("/notes/")[1].split("/")[0])
+            return FakeResponse(self.reactions.get(note_id, []))
+        return FakeResponse(self.payload)
+
+
+def gitlab_reacting(payload, reactions) -> review.GitLab:
+    gl = gitlab_with(payload)
+    gl.client = ReactingClient(payload, reactions)
+    return gl
+
+
 def gitlab_with(payload) -> review.GitLab:
     cfg = board.GitLabConfig("gitlab.example.com", ("my-group/my-app",), 7)
     gl = review.GitLab.__new__(review.GitLab)
@@ -1223,3 +1244,46 @@ async def test_an_unsettled_merge_request_is_still_sent_rather_than_just_opened(
         await pilot.press("enter")
         await pilot.pause()
         assert asked == [ui.rows[0].mr.key]
+
+
+# ---- a reaction answers ----
+
+def asked_of_you(note_id: int) -> list[dict]:
+    """One open thread whose last word is someone else's question."""
+    return [{"id": "dddddd44", "individual_note": False,
+             "notes": [{"id": note_id, "body": "ここは意図通りですか",
+                        "resolvable": True, "resolved": False,
+                        "author": {"username": "sato_k", "id": 9}}]}]
+
+
+def test_your_reaction_hands_the_turn_back():
+    """Reacting is an answer without words; the row should stop asking."""
+    gl = gitlab_reacting(asked_of_you(11),
+                         {11: [{"name": "thumbsup", "user": {"id": 7}}]})
+    assert gl.threads(mr())[0].waiting_on_me is False
+
+
+def test_any_emoji_of_yours_counts_as_the_answer():
+    gl = gitlab_reacting(asked_of_you(12), {12: [{"name": "eyes", "user": {"id": 7}}]})
+    assert gl.threads(mr())[0].waiting_on_me is False
+
+
+def test_someone_elses_reaction_is_not_your_answer():
+    gl = gitlab_reacting(asked_of_you(13),
+                         {13: [{"name": "thumbsup", "user": {"id": 9}}]})
+    assert gl.threads(mr())[0].waiting_on_me is True
+
+
+def test_a_thread_you_wrote_last_costs_no_reaction_read():
+    """The turn is already theirs, so there is nothing to pay for."""
+    gl = gitlab_reacting(
+        [{"id": "eeeeee55", "individual_note": False,
+          "notes": [{"id": 14, "body": "直しました", "resolvable": True, "resolved": False,
+                     "author": {"username": "sato_k", "id": 9}},
+                    {"id": 15, "body": "確認お願いします", "resolvable": True,
+                     "resolved": False, "author": {"username": "you", "id": 7}}]}],
+        {},
+    )
+    threads = gl.threads(mr())
+    assert threads[0].waiting_on_me is False
+    assert not [url for url, _ in gl.client.calls if "award_emoji" in url]

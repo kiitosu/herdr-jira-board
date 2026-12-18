@@ -386,6 +386,12 @@ answered since someone else wrote is yours (`● yours`), one you answered last
 is theirs (`◐ theirs`), and a merge request with no thread left open is
 settled (`○ settled`). One thread waiting on you makes the whole row yours.
 
+A reaction of yours on the last comment answers it too. Any emoji counts:
+👍 is the usual one, but 👀 and 🙏 close a point just as plainly, and a row
+that kept asking for words you had already given in an emoji would be read
+as wrong. Reading them costs a request per thread that would otherwise be
+yours, since this GitLab serves reactions per comment and nowhere else.
+
 A comment of your own is not a thread. GitLab keeps what you leave with
 `Comment` apart from what you open with `Start thread`, and only the second
 asks for a reply, so your own plain comment is counted as nobody's turn.
