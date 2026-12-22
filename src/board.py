@@ -38,6 +38,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -276,6 +277,12 @@ MESSAGES: dict[str, dict[str, str]] = {
                          "ja": "相棒セッションを開けません: {error}"},
     "companion_focus_failed": {"en": "Cannot focus the companion session: {error}",
                                "ja": "相棒セッションへ移動できません: {error}"},
+    "no_socket_env": {
+        "en": "HERDR_SOCKET_PATH is unset; the board has to run as a herdr plugin pane for this.",
+        "ja": "HERDR_SOCKET_PATH がありません（この機能は herdr のプラグインペインとしての起動が必要です）。",
+    },
+    "settle_failed": {"en": "Could not put the board's tab first: {error}",
+                      "ja": "ボードのタブを先頭へ移せませんでした: {error}"},
     "no_pane_env": {
         "en": "HERDR_PANE_ID is unset; the board has to run as a herdr plugin pane for this.",
         "ja": "HERDR_PANE_ID がありません（この機能は herdr のプラグインペインとしての起動が必要です）。",
@@ -1424,6 +1431,100 @@ def bring_beside_board(pane_id: str) -> bool:
     return True
 
 
+def herdr_api(method: str, params: dict) -> dict:
+    """Send one request straight to herdr's socket, for what its CLI has no command for.
+
+    herdr speaks one JSON object to a line. Raises RuntimeError when the board
+    was not started by herdr, so has no socket to talk to, or when herdr
+    answers with an error.
+    """
+    path = os.environ.get("HERDR_SOCKET_PATH")
+    if not path:
+        raise RuntimeError(t("no_socket_env"))
+    request = json.dumps({"id": "jira-board", "method": method, "params": params}) + "\n"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(5)
+        conn.connect(path)
+        conn.sendall(request.encode())
+        reply = b""
+        while not reply.endswith(b"\n"):
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            reply += chunk
+    try:
+        answer = json.loads(reply or b"{}")
+    except ValueError:
+        answer = {}
+    if error := answer.get("error"):
+        raise RuntimeError(str(error.get("message") if isinstance(error, dict) else error))
+    return answer
+
+
+# What the board's pane and tab are called. The pane's label is the title in
+# herdr-plugin.toml; the tab is given the same name so that it reads the same
+# wherever it is looked for.
+BOARD_LABEL = "Jira Board"
+
+
+def settle_own_tab() -> bool:
+    """Name the board's tab after the board and put it first among the tabs.
+
+    So that the board is always in the same place under the same name. Only
+    for a tab the board has to itself: a board split into another tab — an
+    issue's, say — would otherwise rename and move that tab, and the tab's
+    name is what ties it to its issue. True when the tab was settled.
+    """
+    tab_id = os.environ.get("HERDR_TAB_ID")
+    if not tab_id:
+        return False
+    tab = find_key(herdr("tab", "get", tab_id), "tab") or {}
+    if tab.get("pane_count") != 1:
+        return False
+    if strip_status_icon(str(tab.get("label") or "")) != BOARD_LABEL:
+        herdr("tab", "rename", tab_id, BOARD_LABEL)
+    herdr_api("tab.move", {"tab_id": tab_id, "insert_index": 0})
+    return True
+
+
+def running_board_pane(workspace_id: str) -> str:
+    """The pane of a board already running in a workspace ("" when there is none)."""
+    try:
+        panes = find_key(herdr("pane", "list"), "panes") or []
+    except (subprocess.CalledProcessError, OSError):
+        return ""
+    for pane in panes:
+        if not isinstance(pane, dict) or str(pane.get("label") or "") != BOARD_LABEL:
+            continue
+        if workspace_id and str(pane.get("workspace_id") or "") != workspace_id:
+            continue
+        return str(pane.get("pane_id") or "")
+    return ""
+
+
+def open_board() -> int:
+    """Go to the workspace's board, or open one when none is running (the `open-board` action).
+
+    Runs outside the TUI, when the key is pressed: whether a board is already
+    up is known then, before anything is opened. One board to a workspace —
+    a second would only take the companion and the review board away from
+    the first, and leave a tab behind on every press.
+    """
+    try:
+        context = json.loads(os.environ.get("HERDR_PLUGIN_CONTEXT_JSON") or "{}")
+    except ValueError:
+        context = {}
+    workspace = (str(context.get("workspace_id") or "")
+                 or str(context.get("tab_id") or "").split(":")[0]
+                 or os.environ.get("HERDR_WORKSPACE_ID") or "")
+    if pane := running_board_pane(workspace):
+        herdr("plugin", "pane", "focus", pane)
+        return 0
+    where = ("--workspace", workspace) if workspace else ()
+    herdr("plugin", "pane", "open", "--plugin", "jira-board", "--entrypoint", "board", *where)
+    return 0
+
+
 def gather_beside_board() -> bool:
     """Bring a companion running in another tab, and its review board, to this board.
 
@@ -2260,7 +2361,15 @@ class BoardApp(WideKeys, App):
 
     @work(thread=True)
     def gather_companion(self) -> None:
-        """Have the companion beside the board from the start, wherever it was running."""
+        """Have the companion beside the board from the start, wherever it was running.
+
+        The tab is named and put first before anyone joins it: it is only
+        done for a tab the board has to itself.
+        """
+        try:
+            settle_own_tab()
+        except Exception as e:  # noqa: BLE001
+            self.call_from_thread(self.notify, t("settle_failed", error=e), severity="warning")
         try:
             moved = gather_beside_board()
         except Exception as e:  # noqa: BLE001
@@ -3011,6 +3120,8 @@ if __name__ == "__main__":
         sys.exit(0)
     if "--open-tab-issue" in sys.argv:
         sys.exit(open_tab_issue())
+    if "--open-board" in sys.argv:
+        sys.exit(open_board())
     if "--dump" in sys.argv:
         cfg = Config.load()
         issues = Jira(cfg).search()

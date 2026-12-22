@@ -33,3 +33,6 @@ def isolated_herdr(monkeypatch):
     monkeypatch.setenv("HERDR_BIN_PATH", "/nonexistent/herdr")
     monkeypatch.delenv("HERDR_TAB_ID", raising=False)
     monkeypatch.delenv("HERDR_PANE_ID", raising=False)
+    monkeypatch.delenv("HERDR_WORKSPACE_ID", raising=False)
+    # The socket is the other way in: without it nothing can be sent past the CLI.
+    monkeypatch.delenv("HERDR_SOCKET_PATH", raising=False)

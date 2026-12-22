@@ -160,6 +160,12 @@ command = "jira-board.open-issue"
 description = "Open the tab's Jira issue"
 ```
 
+`jira-board.open-board` keeps to one board a workspace: when a board is already
+running there, the key goes to it instead of opening a second. A board that
+starts in a tab of its own names that tab `Jira Board` and moves it to the
+front, so the board is always the first tab under the same name. (The plain
+`herdr plugin pane open` command above opens another board every time.)
+
 `jira-board.open-issue` opens the Jira issue behind the current tab — any
 tab, also via `herdr plugin action invoke open-issue --plugin jira-board`
 (herdr's context menus list only built-ins, so a key binding or the CLI is
