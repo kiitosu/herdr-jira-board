@@ -13,7 +13,8 @@ across the bottom — one herdr tab. The companion is a Claude session that
 reads the board and the sessions it started, so you can ask how an issue is
 going without opening each one. The review board lists the merge requests you
 wrote and the ones you commented on, opens them into their unresolved threads,
-and hands a thread to the session that already has the work.
+has a team of Claude agents look into them, a teammate to each thread, and
+hands what you decide there to the session that already has the work.
 
 ![the board, the companion session and the review board](demo/screen.png)
 
@@ -351,7 +352,7 @@ again. Set `preview = false` in the config to have it start off.
 ## Review board
 
 A second board, in its own tab: the merge requests you wrote and the ones you
-commented on, and what the session for each has made of their open threads.
+commented on, and what a teammate per open thread has made of each of them.
 
 ```
 herdr plugin pane open --plugin jira-board --entrypoint review
@@ -371,9 +372,9 @@ author_id = 0
 "my-group/my-app" = "~/repos/my-app"
 ```
 
-`[gitlab.dirs]` says where each project is checked out. Only a throwaway
-session uses it; a session opened for an issue takes its directory from
-`project_dirs`, like every other session.
+`[gitlab.dirs]` says where each project is checked out. Only the sessions of
+a merge request whose branch names no issue use it; a session opened for an
+issue takes its directory from `project_dirs`, like every other session.
 
 Each row is one open merge request: its number, the issue key its branch names,
 whose turn it is, how long since it moved, how many comments it has, the
@@ -401,7 +402,11 @@ pressed.
 On someone else's merge request only the threads you wrote in are counted. A
 discussion between two other people is not waiting on you whoever wrote last,
 and one whose points you have all answered reads as settled — your part of
-that review is done, whatever is left between them.
+that review is done, whatever is left between them. A merge request you asked
+for by URL is the exception: every open thread on it is listed, whoever wrote
+in it. One you never wrote in is listed to be read: its state is `-`, since
+whose turn it is in there is not yours to keep track of, and a merge request
+whose open threads are all like that reads `-` too.
 
 The `Updated` column is how long ago, not a clock time — `45m ago`, `3h ago`,
 `9d ago` — because what a board is read for is who has been waiting and for
@@ -417,21 +422,64 @@ after it does — a thread nobody opened is not on screen to show one.
 - `space` opens a merge request: its unresolved threads, each a row of its own,
   closed. `space` on one of those opens the comment itself and what Claude
   wrote about it
-- `Enter` sends to the session: one thread from its own row, all of them from
-  the merge request's line. On your own merge request Claude is asked for a
-  summary, the points and a draft answer; on someone else's, for what became
-  of the points *you* raised and which still want a reply. It writes one file
-  per thread, `<state dir>/reviews/<project>-<number>-<thread>.md`, which the
-  board picks up on its own — nothing is posted to GitLab, because the
-  replies are yours to send
-- Which session depends on the branch. When it names an issue, that issue's
-  session is used, and started if it is not running. When it names none — or
-  the merge request is someone else's — a throwaway session is started in a tab
-  called `mr-!<number>`, recorded separately from the issue sessions
-- A settled merge request has nothing to send, so `Enter` there only brings its
-  session up. The key always takes you to the session, and sends as well when
-  there is something to send
-- `x` closes throwaway sessions whose merge request has nothing open left
+- `Enter` hands a merge request's open threads to a team: one Claude session
+  for the merge request, in a tab called `mr-!<number>`, and inside it a
+  teammate to each thread (Claude Code's
+  [agent teams](https://code.claude.com/docs/en/agent-teams)). The threads
+  are looked into at the same time, each can be talked over on its own, and
+  the teammates tell each other what they find. From the merge request's
+  line it hands over every open thread that nobody is on yet and that has no
+  decided policy, the threads waiting on you first; from a thread's row,
+  that thread alone. Threads that turn up later join the team that is there.
+  Pressed where there is nothing left to hand over, it only takes you to the
+  tab, and to the lead's own screen there (`main`) whichever teammate you
+  looked at last. At most four are looked into at once; the rest are handed over by the
+  next press. The lead is asked to start the teammates on Opus
+- `Enter` on a thread the team already has takes you to the tab and opens
+  that thread's teammate there, so what you type goes to it. The board does
+  this by pressing the keys you would: in the tab, `↓` walks the list of
+  teammates — each is named `thread-<thread>` — and `Enter` opens one. A
+  teammate answers once it has finished reading, not while it reads
+- Claude Code takes idle teammates out of that list: past the third they
+  share one row, and half a minute after the whole team has gone idle their
+  rows are gone. The board opens the shared row out. For a row that is gone
+  it asks the lead to send that teammate a message, which is what brings a
+  row back, and opens the teammate once it has: that takes a turn of the
+  lead's and one of the teammate's, and some seconds. Type nothing in the
+  tab until the screen opens. A teammate with nothing written yet is not
+  called for, and you are left on the tab
+- Agent teams are experimental and off by default in Claude Code. The board
+  switches them on for that one tab, by starting it with
+  `CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1`, and for no other session
+- A teammate reads and never edits, because the whole team shares one
+  checkout — the one the merge request's own session would open in. On your
+  own merge request it is asked for a summary, the options, a recommendation
+  and what it needs you to decide; on someone else's, also for what became
+  of a point *you* raised. Once you have talked it over and settled it, the
+  teammate adds a `## 決定した方針` heading with the decision and a
+  `## 返信案` heading with a draft reply. It writes one file per thread,
+  `<state dir>/reviews/<project>-<number>-<thread>.md`, which the board picks
+  up on its own — nothing is posted to GitLab, because the replies are yours
+  to send
+- Each thread's row says where it stands: `◆ working` once the team has it
+  and nothing is written yet, `● discuss` when its reading is written and it
+  is waiting on you, and `✔ decided` once the file carries the decision.
+  This is read from the file, because herdr sees the team's tab and not the
+  teammates in it
+- `f` hands the threads whose policy is decided to one session to fix, in
+  order, in one working tree. That session writes what it changed under a
+  `## 対応結果` heading in each thread's file, and a thread that has one is
+  not sent again. Only your own merge requests are fixed
+- Which session fixes depends on the branch. When it names an issue, that
+  issue's session is used, and started if it is not running — never the
+  team, which only reads. When it names none, the merge request's
+  `mr-!<number>` session does the fixing itself
+- A settled merge request has nothing to look into, so `Enter` there only
+  brings its session up
+- `x` closes the `mr-!<number>` sessions, and the teams in them, whose merge
+  request has nothing open left. A thread that is no longer open is
+  forgotten, so it is handed over afresh if it comes back; one the board
+  could not read is not counted as closed
 - `o` opens a browser on what the cursor is on — the thread itself from a
   thread's row, the merge request from its own — and `r` fetches again
 - `g` asks for a merge request the queries would never find: someone else's,
