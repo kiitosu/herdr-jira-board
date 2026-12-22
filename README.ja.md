@@ -151,6 +151,12 @@ command = "jira-board.open-issue"
 description = "タブの課題をブラウザで開く"
 ```
 
+`jira-board.open-board` は、ボードをワークスペースに1つだけにします。その
+ワークスペースでボードが既に動いていれば、2つ目を開かずにそのボードへ移動します。
+自分だけのタブで起動したボードは、タブの名前を `Jira Board` にして先頭へ移すので、
+ボードは常に同じ名前で一番左のタブにあります（上の `herdr plugin pane open` を
+直接実行した場合は、実行のたびに別のボードが開きます）。
+
 `jira-board.open-issue` は、今いるタブに対応する Jira 課題をブラウザで開く
 タブアクションです（herdr の右クリックメニューには組み込み項目しか並ばないため、
 実行手段はキーバインドか `herdr plugin action invoke open-issue --plugin jira-board`

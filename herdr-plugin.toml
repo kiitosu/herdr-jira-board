@@ -15,7 +15,7 @@ command = ["bash", "bin/setup"]
 [[actions]]
 id = "open-board"
 title = "Open Jira board"
-command = ["bash", "-c", "exec herdr plugin pane open --plugin jira-board --entrypoint board"]
+command = ["bash", "-c", "exec \"$HERDR_PLUGIN_ROOT/bin/jira-board\" --open-board"]
 contexts = ["workspace"]
 
 [[actions]]
