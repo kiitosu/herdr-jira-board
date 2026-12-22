@@ -7,6 +7,7 @@ a merge request gets, and when a recorded session is no longer one.
 """
 
 import os
+import subprocess
 
 import httpx
 import pytest
@@ -29,6 +30,7 @@ def isolated_review_state(tmp_path, monkeypatch):
     """Keep the review board's own files out of the real state directory."""
     monkeypatch.setattr(review, "REVIEWS_DIR", tmp_path / "reviews")
     monkeypatch.setattr(review, "MR_SESSIONS_PATH", tmp_path / "mr_sessions.json")
+    monkeypatch.setattr(review, "THREAD_SESSIONS_PATH", tmp_path / "thread_sessions.json")
     monkeypatch.setattr(review, "STATE_DIR", tmp_path)
 
 
@@ -270,42 +272,166 @@ THREADS = [
 ]
 
 
-def test_your_own_merge_request_asks_for_draft_answers():
-    text = review.prompt_for(mr(mine=True), THREADS)
-    assert "回答案" in text
+def test_your_own_merge_request_asks_for_a_policy_to_decide():
+    text = review.prompt_for_team(mr(mine=True), THREADS)
+    assert "未解決コメント 2 件について、対応方針を決めるための調査" in text
     assert "指摘に相手がどう答えたか" not in text
-    assert "投稿はしないでください" in text
+    assert "MR への投稿はしない" in text
 
 
-def test_someone_elses_merge_request_asks_what_became_of_your_points():
-    text = review.prompt_for(mr(mine=False, author="sato_k"), THREADS)
+def test_someone_elses_merge_request_asks_what_became_of_your_point():
+    text = review.prompt_for_team(mr(mine=False, author="sato_k"), THREADS)
     assert "sato_k さんの MR" in text
     assert "指摘に相手がどう答えたか" in text
     assert "glab mr diff 412 -R my-group/my-app" in text
+    # Someone else's merge request is not yours to fix, so nothing is said
+    # about a fix that comes later.
+    assert "MR のセッションがまとめて" not in text
 
 
-def test_the_prompt_carries_the_threads_and_where_to_write():
-    text = review.prompt_for(mr(), THREADS)
+def test_the_prompt_carries_each_thread_and_where_to_write():
+    text = review.prompt_for_team(mr(), THREADS)
     assert "スレッド 9f3c1a / sato_k (src/tax.ts:48)" in text
     assert "  > rounding is up here" in text
-    assert "スレッド 2b7e04 / tanaka_y\n" in text  # no location, no parentheses
-    assert str(review.review_path(mr(), THREADS[0])) in text
+    for thread in THREADS:
+        assert f"  書き込み先: {review.review_path(mr(), thread)}" in text
     assert mr().url in text
+    # No location, no parentheses.
+    assert "スレッド 2b7e04 / tanaka_y\n" in text
 
 
 def test_a_long_comment_is_cut_so_one_thread_cannot_fill_the_prompt():
     long_thread = review.Thread(id="x", author="a", body="\n".join(f"line {i}" for i in range(40)))
-    text = review.prompt_for(mr(), [long_thread])
+    text = review.prompt_for_team(mr(), [long_thread])
     assert "line 11" in text
     assert "line 12" not in text
 
 
+def test_the_prompt_names_the_model_the_teammates_run_on():
+    """Left unnamed, a teammate runs on the lead's own model."""
+    assert "チームメイトのモデルは opus にしてください。" in review.prompt_for_team(mr(), THREADS)
+
+
+def test_the_prompt_asks_for_a_team_and_not_for_subagents():
+    """A session left to choose uses subagents, which nobody can talk to."""
+    text = review.prompt_for_team(mr(), THREADS)
+    assert "エージェントチームで行ってください" in text
+    assert "サブエージェントではなく" in text
+    # The lead stays out of the reading, so it is free to answer.
+    assert "自分では調査せず" in text
+
+
+def test_each_thread_names_the_teammate_that_takes_it():
+    """The name is how the user finds a thread's teammate in the session."""
+    text = review.prompt_for_team(mr(), THREADS)
+    assert "  担当: thread-9f3c1a" in text
+    assert "  担当: thread-2b7e04" in text
+
+
+def test_a_team_that_is_already_there_is_joined_rather_than_made_again():
+    """The same words either way, so the board need not know which it is."""
+    assert "既にチームがあるときは、同じチームにチームメイトを足してください" in (
+        review.prompt_for_team(mr(), THREADS))
+
+
+def test_the_teammates_are_told_to_read_and_not_to_edit():
+    """Every teammate reads the same checkout."""
+    text = review.prompt_for_team(mr(), THREADS)
+    assert "リポジトリのファイルは編集しない" in text
+    assert "修正はチームでは行わない" in text
+
+
+def test_the_teammates_are_told_to_tell_each_other_what_they_find():
+    """Two points about the same code must not be decided two ways."""
+    assert "そのスレッドのチームメイトにメッセージで知らせる" in (
+        review.prompt_for_team(mr(), THREADS))
+
+
+def test_the_prompt_names_the_heading_the_board_looks_for():
+    """The board tells a decided thread by this heading and nothing else."""
+    text = review.prompt_for_team(mr(), THREADS)
+    assert f"## {review.DECIDED_TITLE}" in text
+    assert f"## {review.REPLY_TITLE}" in text
+
+
+# ---- what is decided ----
+
+@pytest.mark.parametrize(
+    "written, expected",
+    [
+        ("", False),
+        ("## 要約\n丸めが切り上げです。\n\n## 選択肢\n- A\n- B\n", False),
+        ("## 要約\n…\n\n## 決定した方針\nA にする。\n", True),
+        ("### 決定した方針（再検討）\nB にする。\n", True),
+        # Talking about the heading is not writing it.
+        ("方針が決まったら「決定した方針」を書きます。\n", False),
+    ],
+)
+def test_a_thread_is_decided_once_its_file_carries_the_heading(written, expected):
+    assert review.is_decided(written) is expected
+
+
+@pytest.mark.parametrize(
+    "thread, expected",
+    [
+        (review.Thread(id="a", author="x", body="b"), ""),
+        (review.Thread(id="a", author="x", body="b", starting=True), "starting"),
+        (review.Thread(id="a", author="x", body="b", pane="w1:p1", status="working"), "working"),
+        # herdr sees the tab and not the teammate: an idle tab with nothing
+        # written yet is a lead waiting on a teammate still reading.
+        (review.Thread(id="a", author="x", body="b", pane="w1:p1", status="idle"), "working"),
+        (review.Thread(id="a", author="x", body="b", pane="w1:p1", status="idle",
+                       review="## 要約\n…"), "waiting"),
+        # A working tab says only that somebody in the team is: this
+        # thread's reading is written, so it is the user it waits on.
+        (review.Thread(id="a", author="x", body="b", pane="w1:p1", status="working",
+                       review="## 要約\n…"), "waiting"),
+        # A reading left by a team that has since been closed still wants
+        # the user: nothing was decided.
+        (review.Thread(id="a", author="x", body="b", review="## 要約\n…"), "waiting"),
+        (review.Thread(id="a", author="x", body="b", pane="w1:p1", status="idle",
+                       review="## 決定した方針\nA"), "decided"),
+        (review.Thread(id="a", author="x", body="b", review="## 決定した方針\nA"), "decided"),
+        (review.Thread(id="a", author="x", body="b", pane="w1:p1", status="working",
+                       review="## 決定した方針\nA"), "decided"),
+    ],
+)
+def test_a_thread_says_where_its_looking_into_stands(thread, expected):
+    assert review.thread_stage(thread) == expected
+
+
+def test_every_stage_fits_the_session_column():
+    from rich.cells import cell_len
+
+    for stage in review.STAGE_STYLES:
+        for text in board.MESSAGES[f"thread_{stage}"].values():
+            assert cell_len(text) < review.COLUMNS["session"], text
+
+
+def test_a_threads_row_shows_where_its_looking_into_stands():
+    thread = review.Thread(id="a1", author="sato_k", body="b", pane="w1:p1", status="working")
+    assert board.MESSAGES["thread_working"]["ja"] in review.ThreadView(mr(), thread).render_head().plain
+
+
+# ---- handing the decided threads over to be fixed ----
+
+def test_the_fix_prompt_names_each_decided_threads_file():
+    text = review.prompt_to_fix(mr(), THREADS)
+    assert "2 件を修正してください" in text
+    for thread in THREADS:
+        assert str(review.review_path(mr(), thread)) in text
+    assert f"## {review.FIXED_TITLE}" in text
+    assert "投稿はしないでください" in text
+
+
 # ---- which session ----
 
-def app_with(monkeypatch, *, sessions=None, temps=None, statuses=None, dirs=None) -> review.ReviewApp:
+def app_with(monkeypatch, *, sessions=None, temps=None, statuses=None, dirs=None,
+             of_threads=None) -> review.ReviewApp:
     monkeypatch.setenv("GITLAB_TOKEN", "token")
     monkeypatch.setattr(review, "load_sessions", lambda: sessions or {})
     monkeypatch.setattr(review, "load_mr_sessions", lambda: temps or {})
+    monkeypatch.setattr(review, "load_thread_sessions", lambda: of_threads or {})
     monkeypatch.setattr(review, "agent_statuses", lambda: statuses)
     cfg = board.Config(
         site="https://example.atlassian.net", email="you@example.com", api_token="t", jql="jql",
@@ -369,6 +495,41 @@ def test_the_review_a_session_wrote_is_picked_up(monkeypatch, tmp_path):
     assert "2 点あります。" in row.threads[0].review
 
 
+def test_a_thread_knows_the_session_whose_team_has_it(monkeypatch):
+    """Recorded per thread: a team has only the threads it was handed."""
+    app = app_with(
+        monkeypatch,
+        sessions={"ABC-123": "w1:p1"},
+        of_threads={"my-group-my-app-412-9f3c1a": "w3:p1"},
+        statuses={"w1:p1": "idle", "w3:p1": "working"},
+    )
+    row = review.Row(mr(branch="ABC-123/slug"))
+    row.threads = [review.Thread(id="9f3c1a", author="sato_k", body="rounding"),
+                   review.Thread(id="2b7e04", author="tanaka_y", body="one rate")]
+    app.rows = [row]
+    app.annotate()
+    assert row.pane == "w1:p1"
+    assert (row.threads[0].pane, row.threads[0].status) == ("w3:p1", "working")
+    assert row.threads[1].pane == ""
+
+
+def test_a_threads_recorded_pane_whose_agent_is_gone_is_not_a_team(monkeypatch):
+    app = app_with(monkeypatch, of_threads={"my-group-my-app-412-9f3c1a": "w3:p1"}, statuses={})
+    row = review.Row(mr())
+    row.threads = [review.Thread(id="9f3c1a", author="sato_k", body="rounding")]
+    app.rows = [row]
+    app.annotate()
+    assert row.threads[0].pane == ""
+
+
+def test_a_review_session_opens_where_its_merge_requests_own_would(monkeypatch):
+    app = app_with(monkeypatch, statuses={}, dirs={"my-group/my-app": "~/repos/elsewhere"})
+    # A branch that names an issue: the issue's directory, as its session has.
+    assert app.session_dir(mr(branch="ABC-123/slug")).endswith("/repos/my-app")
+    # One that names none: the checkout of the project.
+    assert app.session_dir(mr(branch="rename")).endswith("/repos/elsewhere")
+
+
 def test_a_throwaway_session_opens_in_the_checkout_named_for_its_project(monkeypatch):
     app = app_with(monkeypatch, statuses={}, dirs={"my-group/my-app": "~/repos/my-app"})
     assert app.temp_dir(mr()).endswith("/repos/my-app")
@@ -403,7 +564,7 @@ def ui(monkeypatch):
     ]
     app.rows = rows
     monkeypatch.setattr(app, "load", app.populate)
-    monkeypatch.setattr(review.GitLab, "threads", lambda self, m: [])
+    monkeypatch.setattr(review.GitLab, "threads", lambda self, m, **_: [])
     return app
 
 
@@ -499,10 +660,11 @@ async def test_a_settled_merge_request_is_not_sent_to_a_session(ui, monkeypatch)
 
 # ---- putting throwaway sessions away ----
 
-def closing_app(monkeypatch, rows, temps):
+def closing_app(monkeypatch, rows, temps, of_threads=None):
     """A board whose `x` records what it asked herdr to do, instead of doing it."""
-    app = app_with(monkeypatch, temps=temps, statuses={})
+    app = app_with(monkeypatch, temps=temps, statuses={}, of_threads=of_threads)
     app.rows = rows
+    app.unread = set()  # as after a read of the board that reached everything
     calls: list[tuple[str, ...]] = []
 
     def fake_herdr(*args):
@@ -533,6 +695,82 @@ def test_a_throwaway_session_stays_while_its_merge_request_has_comments_open(mon
     assert calls == []
 
 
+def row_with_thread(thread_id="9f3c1a"):
+    row = review.Row(mr(iid=412))
+    row.threads = [review.Thread(id=thread_id, author="sato_k", body="rounding")]
+    return row
+
+
+def test_a_thread_no_longer_open_is_forgotten_and_its_teams_tab_is_left(monkeypatch):
+    """The team's tab holds the other thread's teammate too, and that one is open."""
+    app, calls = closing_app(
+        monkeypatch, [row_with_thread("9f3c1a")], {},
+        of_threads={"my-group-my-app-412-9f3c1a": "w9:p1",
+                    "my-group-my-app-412-2b7e04": "w9:p1"},
+    )
+    app.action_close_temp()
+    assert calls == [("drop", "my-group-my-app-412-2b7e04")]
+
+
+def test_a_thread_is_remembered_while_it_is_open(monkeypatch):
+    """Decided is not answered: the thread is open until GitLab says otherwise."""
+    app, calls = closing_app(
+        monkeypatch, [row_with_thread()], {},
+        of_threads={"my-group-my-app-412-9f3c1a": "w9:p1"},
+    )
+    app.action_close_temp()
+    assert calls == []
+
+
+def test_a_thread_is_remembered_when_its_merge_request_could_not_be_read(monkeypatch):
+    """A thread missing because GitLab failed is not a thread that was resolved."""
+    app, calls = closing_app(
+        monkeypatch, [], {},
+        of_threads={"my-group-my-app-412-9f3c1a": "w9:p1"},
+    )
+    app.unread = {"my-group-my-app-412-"}
+    app.action_close_temp()
+    assert calls == []
+
+
+def test_a_team_goes_with_its_session_once_the_merge_request_is_settled(monkeypatch):
+    rows = [review.Row(mr(iid=412, resolved=True))]
+    app, calls = closing_app(
+        monkeypatch, rows, {"my-group-my-app-412": "w9:p1"},
+        of_threads={"my-group-my-app-412-9f3c1a": "w9:p1"},
+    )
+    app.action_close_temp()
+    # One tab closed once, though the session and the thread both name it.
+    assert [c for c in calls if c[:2] == ("tab", "close")] == [("tab", "close", "w9:t1")]
+    assert ("drop", "my-group-my-app-412") in calls
+    assert ("drop", "my-group-my-app-412-9f3c1a") in calls
+
+
+def test_no_thread_is_forgotten_before_the_board_has_been_read(monkeypatch):
+    """An empty board is every thread missing, and none of them known closed."""
+    app = app_with(monkeypatch, statuses={},
+                   of_threads={"my-group-my-app-412-9f3c1a": "w9:p1"})
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(review, "herdr", lambda *args: calls.append(args) or {})
+    monkeypatch.setattr(app, "annotate", lambda: None)
+    monkeypatch.setattr(app, "populate", lambda: None)
+    monkeypatch.setattr(app, "notify", lambda *a, **k: None)
+    app.action_close_temp()
+    assert calls == []
+
+
+def test_a_merge_request_whose_threads_cannot_be_read_is_remembered(monkeypatch):
+    def boom(self, m, **_):
+        raise httpx.ConnectError("down")
+
+    app = app_with(monkeypatch, statuses={})
+    app.unread = set()
+    app.rows = [review.Row(mr(iid=412))]
+    monkeypatch.setattr(review.GitLab, "threads", boom)
+    app.read_threads()
+    assert app.unread == {"my-group-my-app-412-"}
+
+
 # ---- the badge means what the body shows ----
 
 def test_a_merge_request_whose_only_open_thread_is_a_bots_counts_as_settled(monkeypatch):
@@ -542,7 +780,7 @@ def test_a_merge_request_whose_only_open_thread_is_a_bots_counts_as_settled(monk
     """
     app = app_with(monkeypatch, statuses={})
     app.rows = [review.Row(mr(resolved=False))]
-    monkeypatch.setattr(review.GitLab, "threads", lambda self, m: [])
+    monkeypatch.setattr(review.GitLab, "threads", lambda self, m, **_: [])
     app.read_threads()
     assert app.rows[0].mr.resolved is True
     assert app.rows[0].threads == []
@@ -552,14 +790,14 @@ def test_a_merge_request_with_a_human_thread_stays_unresolved(monkeypatch):
     app = app_with(monkeypatch, statuses={})
     app.rows = [review.Row(mr(resolved=False))]
     thread = review.Thread(id="a1", author="sato_k", body="is this right?")
-    monkeypatch.setattr(review.GitLab, "threads", lambda self, m: [thread])
+    monkeypatch.setattr(review.GitLab, "threads", lambda self, m, **_: [thread])
     app.read_threads()
     assert app.rows[0].mr.resolved is False
     assert app.rows[0].threads == [thread]
 
 
 def test_a_merge_request_whose_threads_cannot_be_read_keeps_gitlabs_answer(monkeypatch):
-    def boom(self, m):
+    def boom(self, m, **_):
         raise httpx.HTTPError("down")
 
     app = app_with(monkeypatch, statuses={})
@@ -759,10 +997,606 @@ async def test_enter_on_the_merge_request_sends_every_thread(monkeypatch):
 
 
 def test_the_prompt_for_one_thread_names_only_that_threads_file():
-    text = review.prompt_for(mr(), [THREADS[1]])
+    text = review.prompt_for_team(mr(), [THREADS[1]])
     assert str(review.review_path(mr(), THREADS[1])) in text
     assert str(review.review_path(mr(), THREADS[0])) not in text
-    assert "1 件あります" in text
+
+
+# ---- a team to a merge request, a teammate to a thread ----
+
+def thread_board(monkeypatch, *threads, statuses=None, mine=True, branch="rename"):
+    """A board over one merge request, wired to record what it would hand over.
+
+    Returns the app, the row's view and the list of what was done, in order:
+    ("launch", label, prompt, env) for a review session started, ("send",
+    pane, prompt) for a prompt sent to one already there, and ("focus",
+    pane) for a tab brought to the front. What was recorded is on
+    `app.recorded`.
+    """
+    app = app_with(monkeypatch, statuses={} if statuses is None else statuses)
+    row = review.Row(mr(iid=412, mine=mine, branch=branch))
+    row.threads = list(threads)
+    app.rows = [row]
+    done: list[tuple] = []
+    app.recorded = {}
+
+    def fake_launch(label, cwd, prompt, *, name_base, env=None, **kwargs):
+        done.append(("launch", label, prompt, env))
+        return "w5:lead", "", False, True
+
+    monkeypatch.setattr(review, "launch_agent_tab", fake_launch)
+    monkeypatch.setattr(review.ReviewApp, "focus_session",
+                        lambda self, pane: done.append(("focus", pane)))
+    # What the team's tab shows. It moves on to the next screen each time
+    # something is done to the tab — keys or a prompt — and stays on the last.
+    app.screens = []
+
+    def touch(*what):
+        done.append(what)
+        if len(app.screens) > 1:
+            app.screens.pop(0)
+
+    monkeypatch.setattr(review, "send_prompt", lambda pane, prompt: touch("send", pane, prompt))
+    monkeypatch.setattr(review, "herdr_text",
+                        lambda *args: app.screens[0] if app.screens else "")
+    monkeypatch.setattr(review, "herdr", lambda *args: touch("keys", *args[3:]) or {})
+    monkeypatch.setattr(review, "TEAM_KEY_PAUSE", 0)
+    monkeypatch.setattr(review, "TEAM_CALL_PAUSE", 0)
+    monkeypatch.setattr(review, "TEAM_CALL_READS", 3)
+    monkeypatch.setattr(review, "update_map",
+                        lambda path, values=None, drop_keys=(): app.recorded.update(values or {}))
+    monkeypatch.setattr(review.ReviewApp, "threads_of", lambda self, r: r.threads)
+    monkeypatch.setattr(review.ReviewApp, "say", lambda self, m, severity="information": None)
+    monkeypatch.setattr(app, "call_from_thread", lambda fn, *a: fn(*a))
+    view = review.RowView(row)
+    monkeypatch.setattr(view, "refresh_row", lambda: None)
+    return app, view, done
+
+
+def with_team(view, pane="w5:lead"):
+    """Give the row a review session, as after an earlier `enter`."""
+    view.row.pane, view.row.temporary = pane, True
+
+
+def test_a_thread_is_handed_to_a_team_in_the_merge_requests_one_tab(monkeypatch):
+    first = review.Thread(id="a1", author="sato_k", body="first")
+    second = review.Thread(id="b2", author="tanaka_y", body="second")
+    app, view, done = thread_board(monkeypatch, first, second)
+
+    app._ask(view, second)
+
+    # One tab named for the merge request, not for the thread.
+    assert [(kind, label) for kind, label, *_ in done] == [("launch", "mr-!412")]
+    prompt = done[0][2]
+    assert "thread-b2" in prompt
+    assert "thread-a1" not in prompt
+    assert (second.pane, second.status) == ("w5:lead", "working")
+    assert first.pane == ""
+    assert app.recorded["my-group-my-app-412-b2"] == "w5:lead"
+    assert "my-group-my-app-412-a1" not in app.recorded
+
+
+def test_the_review_session_alone_is_started_with_agent_teams_on(monkeypatch):
+    """Given to that tab and nothing else: every other session works as it did."""
+    thread = review.Thread(id="a1", author="sato_k", body="first")
+    app, view, done = thread_board(monkeypatch, thread)
+
+    app._ask(view, None)
+
+    assert done[0][3] == {"CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1"}
+
+
+def test_a_thread_the_team_has_is_gone_to_not_handed_over_again(monkeypatch):
+    """The user is going back to talk it over; a second prompt would start over."""
+    thread = review.Thread(id="a1", author="sato_k", body="first", pane="w3:p1", status="idle")
+    app, view, done = thread_board(monkeypatch, thread, statuses={"w3:p1": "idle"})
+
+    app._ask(view, thread)
+
+    assert done == [("focus", "w3:p1")]
+
+
+def team_screen(*names, cursor="", shown="main"):
+    """A session's screen ending in its team's list, as Claude Code draws it.
+
+    With a line of the same shape further up, as a transcript can have.
+    """
+    lines = ["● 2 background agents launched", "  ◯ thread-zz  quoted in the transcript",
+             "❯ ", "  ↑/↓ to select", ""]
+    for name in ("main", *names):
+        tail = "" if name == "main" or "idle agent" in name else "  looking into it        idle"
+        lines.append(f"{'❯' if name == cursor else ' '} {'●' if name == shown else '◯'} "
+                     f"{name}{tail}")
+    return "\n".join(lines) + "\n\n"
+
+
+NO_LIST = "● all five are idle\n❯ \n  ⏵⏵ auto mode on · ← 2 agents\n"
+
+
+def test_a_teams_list_is_read_off_the_foot_of_the_screen():
+    rows = review.team_rows(team_screen("thread-a1", "thread-b2", cursor="thread-a1"))
+    # Not the look-alike line in the transcript above.
+    assert [row.name for row in rows] == ["main", "thread-a1", "thread-b2"]
+    assert [row.cursor for row in rows] == [False, True, False]
+    assert [row.shown for row in rows] == [True, False, False]
+
+
+def test_a_screen_with_no_team_has_no_list():
+    assert review.team_rows("● reading the diff\n❯ \n  ? for shortcuts\n") == []
+
+
+def going_to(monkeypatch, *screens, review_text=""):
+    """Press enter on thread b2, which the team in `w3:p1` already has."""
+    thread = review.Thread(id="b2", author="sato_k", body="second", pane="w3:p1", status="idle",
+                           review=review_text)
+    app, view, done = thread_board(monkeypatch, thread, statuses={"w3:p1": "idle"})
+    app.screens = list(screens)
+    app._ask(view, thread)
+    return done
+
+
+def test_enter_on_a_thread_opens_its_teammates_screen(monkeypatch):
+    """The list is not in the order the threads were handed over, so it is read."""
+    done = going_to(monkeypatch, team_screen("thread-a1", "thread-c3", "thread-b2", cursor="main"))
+    assert done == [("focus", "w3:p1"), ("keys", "down", "down", "down", "enter")]
+
+
+def test_the_arrows_go_up_when_the_teammate_is_above(monkeypatch):
+    done = going_to(monkeypatch, team_screen("thread-b2", "thread-a1", "thread-c3",
+                                             cursor="thread-c3", shown="thread-c3"))
+    assert done == [("focus", "w3:p1"), ("keys", "up", "up", "enter")]
+
+
+def test_the_first_arrow_only_steps_into_the_list(monkeypatch):
+    """So the list is read again before the rest are counted."""
+    done = going_to(monkeypatch,
+                    team_screen("thread-a1", "thread-b2"),
+                    team_screen("thread-a1", "thread-b2", cursor="main"))
+    assert done == [("focus", "w3:p1"), ("keys", "down"), ("keys", "down", "down", "enter")]
+
+
+def test_a_teammate_already_on_show_is_sent_no_key(monkeypatch):
+    """Enter there would send whatever the user has half typed to it."""
+    done = going_to(monkeypatch, team_screen("thread-a1", "thread-b2",
+                                             cursor="thread-b2", shown="thread-b2"))
+    assert done == [("focus", "w3:p1")]
+
+
+def test_a_teammate_with_nothing_written_is_not_called_for(monkeypatch):
+    """At work it keeps its row, so one that has none has not been started yet."""
+    done = going_to(monkeypatch, team_screen("thread-a1", cursor="main"))
+    assert done == [("focus", "w3:p1")]
+
+
+def test_a_teammate_folded_into_the_idle_row_is_opened_out_first(monkeypatch):
+    """Past the third idle teammate they share a row, and enter on it opens them out."""
+    done = going_to(
+        monkeypatch,
+        team_screen("thread-a1", "thread-c3", "thread-d4", "2 idle agents", cursor="main"),
+        team_screen("thread-a1", "thread-c3", "thread-d4", "thread-e5", "thread-b2",
+                    cursor="thread-e5"),
+    )
+    assert done == [("focus", "w3:p1"),
+                    ("keys", "down", "down", "down", "down", "enter"),
+                    ("keys", "down", "enter")]
+
+
+def test_a_teammate_gone_from_the_list_is_called_back_by_the_lead(monkeypatch):
+    """Idle rows leave the screen; a message from the lead brings one back."""
+    done = going_to(monkeypatch, NO_LIST,
+                    team_screen("thread-b2"),
+                    team_screen("thread-b2", cursor="main"),
+                    review_text="## Summary\nread")
+    kinds = [step[0] for step in done]
+    assert kinds == ["focus", "send", "keys", "keys"]
+    assert done[1][1] == "w3:p1"
+    assert "thread-b2" in done[1][2]
+    assert done[2:] == [("keys", "down"), ("keys", "down", "enter")]
+
+
+def test_the_call_goes_to_the_lead_not_to_the_teammate_on_show(monkeypatch):
+    """What is typed while a teammate's screen is open goes to that teammate."""
+    done = going_to(monkeypatch,
+                    team_screen("thread-a1", cursor="main", shown="thread-a1"),
+                    team_screen("thread-a1", cursor="main"),
+                    team_screen("thread-a1", "thread-b2", cursor="main"),
+                    review_text="## Summary\nread")
+    assert done[1] == ("keys", "enter")  # enter on `main`, which the arrows are on
+    assert done[2][0] == "send"
+    assert done[3] == ("keys", "down", "down", "enter")
+
+
+def test_a_teammate_that_never_comes_back_leaves_the_user_on_the_tab(monkeypatch):
+    done = going_to(monkeypatch, NO_LIST, review_text="## Summary\nread")
+    assert [step[0] for step in done] == ["focus", "send"]
+
+
+def test_enter_on_the_merge_request_lands_on_the_leads_own_screen(monkeypatch):
+    """Nothing left to hand over, and a teammate's screen was the last one looked at."""
+    thread = review.Thread(id="a1", author="sato_k", body="first", pane="w5:lead", status="idle")
+    app, view, done = thread_board(monkeypatch, thread, statuses={"w5:lead": "idle"})
+    with_team(view)
+    app.screens = [team_screen("thread-a1", cursor="thread-a1", shown="thread-a1"),
+                   team_screen("thread-a1", cursor="main")]
+
+    app._ask(view, None)
+
+    assert done == [("focus", "w5:lead"), ("keys", "up", "enter")]
+
+
+def test_enter_on_the_merge_request_sends_no_key_when_the_lead_is_on_show(monkeypatch):
+    thread = review.Thread(id="a1", author="sato_k", body="first", pane="w5:lead", status="idle")
+    app, view, done = thread_board(monkeypatch, thread, statuses={"w5:lead": "idle"})
+    with_team(view)
+    app.screens = [team_screen("thread-a1", cursor="main")]
+
+    app._ask(view, None)
+
+    assert done == [("focus", "w5:lead")]
+
+
+def test_a_prompt_for_the_lead_first_puts_the_leads_screen_back(monkeypatch):
+    """Handing over more threads while a teammate's screen is open."""
+    thread = review.Thread(id="a1", author="sato_k", body="first")
+    app, view, done = thread_board(monkeypatch, thread, statuses={"w5:lead": "idle"})
+    with_team(view)
+    app.screens = [team_screen("thread-z9", cursor="thread-z9", shown="thread-z9"),
+                   team_screen("thread-z9", cursor="main")]
+
+    app._ask(view, None)
+
+    assert [step[0] for step in done] == ["focus", "keys", "send"]
+    assert done[1] == ("keys", "up", "enter")
+
+
+def test_a_list_the_arrows_never_reach_is_sent_no_enter(monkeypatch):
+    """Something else has the keys: enter would answer whatever that is."""
+    done = going_to(monkeypatch,
+                    team_screen("thread-a1", "thread-b2"),
+                    team_screen("thread-a1", "thread-b2"))
+    assert done == [("focus", "w3:p1"), ("keys", "down")]
+
+
+def test_a_screen_that_cannot_be_read_leaves_the_user_on_the_tab(monkeypatch):
+    thread = review.Thread(id="b2", author="sato_k", body="second", pane="w3:p1", status="idle")
+    app, view, done = thread_board(monkeypatch, thread, statuses={"w3:p1": "idle"})
+
+    def boom(*args):
+        raise subprocess.CalledProcessError(1, "herdr")
+
+    monkeypatch.setattr(review, "herdr_text", boom)
+
+    app._ask(view, thread)
+
+    assert done == [("focus", "w3:p1")]
+
+
+def test_a_thread_whose_teams_tab_was_closed_is_handed_over_again(monkeypatch):
+    thread = review.Thread(id="a1", author="sato_k", body="first", pane="w3:p1", status="idle")
+    app, view, done = thread_board(monkeypatch, thread, statuses={})  # the tab is gone
+
+    app._ask(view, thread)
+
+    assert [kind for kind, *_ in done] == ["launch"]
+
+
+def test_enter_on_the_merge_request_hands_every_thread_over_in_one_prompt(monkeypatch):
+    """One session to the merge request: four threads are not four tabs."""
+    first = review.Thread(id="a1", author="sato_k", body="first")
+    second = review.Thread(id="b2", author="tanaka_y", body="second")
+    app, view, done = thread_board(monkeypatch, first, second)
+
+    app._ask(view, None)
+
+    assert [kind for kind, *_ in done] == ["launch"]
+    assert "thread-a1" in done[0][2] and "thread-b2" in done[0][2]
+    assert (first.pane, second.pane) == ("w5:lead", "w5:lead")
+    assert view.row.expanded is True
+
+
+def test_a_thread_that_turns_up_later_joins_the_team_that_is_there(monkeypatch):
+    """Sent though the tab reads as working: that is any teammate, not the lead."""
+    has_teammate = review.Thread(id="a1", author="sato_k", body="first", pane="w5:lead")
+    new = review.Thread(id="b2", author="tanaka_y", body="second")
+    app, view, done = thread_board(monkeypatch, has_teammate, new,
+                                   statuses={"w5:lead": "working"})
+    with_team(view)
+
+    app._ask(view, None)
+
+    assert [step[:2] for step in done] == [("focus", "w5:lead"), ("send", "w5:lead")]
+    assert "thread-b2" in done[1][2]
+    assert "thread-a1" not in done[1][2]
+    assert new.pane == "w5:lead"
+
+
+def test_the_issues_own_session_does_not_lead_a_team(monkeypatch):
+    """It was started without Agent Teams, and it is the one that edits."""
+    thread = review.Thread(id="a1", author="sato_k", body="first")
+    app, view, done = thread_board(monkeypatch, thread, branch="ABC-123/slug",
+                                   statuses={"w1:p1": "idle"})
+    view.row.pane = "w1:p1"  # the issue's session, as `annotate` would leave it
+
+    app._ask(view, None)
+
+    assert [(kind, label) for kind, label, *_ in done] == [("launch", "mr-!412")]
+
+
+def test_with_nothing_left_to_hand_over_enter_goes_to_the_team(monkeypatch):
+    thread = review.Thread(id="a1", author="sato_k", body="first", pane="w5:lead")
+    app, view, done = thread_board(monkeypatch, thread, statuses={"w5:lead": "idle"})
+    with_team(view)
+
+    app._ask(view, None)
+
+    assert done == [("focus", "w5:lead")]
+
+
+def test_a_thread_on_its_way_to_the_team_is_held_by_key_until_it_is_there(monkeypatch):
+    """`r` rebuilds every thread, so the mark on the thread itself is not enough."""
+    thread = review.Thread(id="a1", author="sato_k", body="first")
+    app, view, _done = thread_board(monkeypatch, thread)
+    held: list[bool] = []
+
+    def launch(label, cwd, prompt, *, name_base, **kwargs):
+        held.append("my-group-my-app-412-a1" in app.asking)
+        return "w5:p1", "", False, True
+
+    monkeypatch.setattr(review, "launch_agent_tab", launch)
+
+    app._ask(view, None)
+
+    assert held == [True]
+    assert "my-group-my-app-412-a1" not in app.asking
+
+
+def test_a_thread_whose_prompt_did_not_land_is_not_recorded_as_handed_over(monkeypatch):
+    """The folder-trust question: nobody is on the thread until it is answered."""
+    thread = review.Thread(id="a1", author="sato_k", body="first")
+    app, view, _done = thread_board(monkeypatch, thread)
+    monkeypatch.setattr(review, "launch_agent_tab",
+                        lambda *a, **k: ("w5:p1", "", False, False))
+
+    app._ask(view, None)
+
+    assert thread.pane == ""
+    assert "my-group-my-app-412-a1" not in app.recorded
+
+
+def test_a_thread_the_team_has_or_one_decided_is_not_handed_over_again(monkeypatch):
+    has_teammate = review.Thread(id="a1", author="sato_k", body="first",
+                                 pane="w3:p1", status="idle")
+    decided = review.Thread(id="b2", author="tanaka_y", body="second")
+    untouched = review.Thread(id="c3", author="sato_k", body="third")
+    app, view, done = thread_board(monkeypatch, has_teammate, decided, untouched,
+                                   statuses={"w3:p1": "idle"})
+    review.REVIEWS_DIR.mkdir(parents=True)
+    review.review_path(view.row.mr, decided).write_text("## 決定した方針\nA にする。\n")
+
+    app._ask(view, None)
+
+    prompt = done[0][2]
+    assert "thread-c3" in prompt
+    assert "thread-a1" not in prompt and "thread-b2" not in prompt
+
+
+def test_only_so_many_teammates_work_at_once(monkeypatch):
+    """A merge request with twenty threads must not start twenty teammates."""
+    threads = [review.Thread(id=f"t{i}", author="sato_k", body="x") for i in range(6)]
+    app, view, done = thread_board(monkeypatch, *threads)
+    said: list[str] = []
+    monkeypatch.setattr(review.ReviewApp, "say",
+                        lambda self, m, severity="information": said.append(m))
+
+    app._ask(view, None)
+
+    assert done[0][2].count("担当: thread-") == review.TEAMMATES_AT_ONCE
+    left = len(threads) - review.TEAMMATES_AT_ONCE
+    assert board.MESSAGES["threads_over_cap"]["ja"].format(
+        iid=412, left=left, cap=review.TEAMMATES_AT_ONCE) in said
+
+
+def test_the_threads_waiting_on_you_are_handed_over_before_the_others(monkeypatch):
+    monkeypatch.setattr(review, "TEAMMATES_AT_ONCE", 1)
+    theirs = review.Thread(id="a1", author="you", body="first", waiting_on_me=False)
+    yours = review.Thread(id="b2", author="sato_k", body="second", waiting_on_me=True)
+    app, view, done = thread_board(monkeypatch, theirs, yours)
+
+    app._ask(view, None)
+
+    assert "thread-b2" in done[0][2]
+    assert "thread-a1" not in done[0][2]
+
+
+def test_a_thread_still_being_looked_into_counts_against_the_limit(monkeypatch):
+    monkeypatch.setattr(review, "TEAMMATES_AT_ONCE", 1)
+    busy = review.Thread(id="a1", author="sato_k", body="first", pane="w3:p1", status="working")
+    waiting = review.Thread(id="b2", author="sato_k", body="second")
+    app, view, done = thread_board(monkeypatch, busy, waiting,
+                                   statuses={"w3:p1": "working"})
+
+    app._ask(view, None)
+
+    assert done == []
+
+
+def test_a_thread_whose_reading_is_written_makes_room_for_the_next(monkeypatch):
+    """Its teammate is waiting on the user, not reading code."""
+    monkeypatch.setattr(review, "TEAMMATES_AT_ONCE", 1)
+    read = review.Thread(id="a1", author="sato_k", body="first", pane="w3:p1",
+                         status="working", review="## 要約\n…")
+    waiting = review.Thread(id="b2", author="sato_k", body="second")
+    app, view, done = thread_board(monkeypatch, read, waiting,
+                                   statuses={"w3:p1": "working"})
+
+    app._ask(view, None)
+
+    assert "thread-b2" in done[0][2]
+
+
+def test_a_thread_resolved_since_the_board_was_read_is_not_handed_over(monkeypatch):
+    stale = review.Thread(id="a1", author="sato_k", body="first")
+    still = review.Thread(id="b2", author="sato_k", body="second")
+    app, view, done = thread_board(monkeypatch, stale, still)
+    monkeypatch.setattr(review.ReviewApp, "threads_of", lambda self, r: [still])
+
+    app._ask(view, None)
+
+    assert "thread-b2" in done[0][2]
+    assert "thread-a1" not in done[0][2]
+
+
+@pytest.mark.asyncio
+async def test_a_second_thread_can_be_started_while_the_first_is_coming_up(monkeypatch):
+    """Held per thread: one thread starting must not hold the next one back."""
+    first = review.Thread(id="a1", author="sato_k", body="first")
+    second = review.Thread(id="b2", author="tanaka_y", body="second")
+    app = ui_with_threads(monkeypatch, first, second)
+    asked: list[str] = []
+    # Never finishes: the first thread's session is still coming up.
+    monkeypatch.setattr(review.ReviewApp, "ask",
+                        lambda self, view, one=None: asked.append(one.id))
+    async with app.run_test() as pilot:
+        await settled(app, pilot)
+        await pilot.press("space")
+        await pilot.pause()
+        await pilot.press("down")
+        await pilot.press("enter")
+        await pilot.press("enter")  # the same thread again: nothing more
+        await pilot.press("down")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert asked == ["a1", "b2"]
+
+
+@pytest.mark.asyncio
+async def test_a_threads_row_follows_its_teams_tab_without_a_refresh(monkeypatch):
+    """A team whose tab was closed has nobody on the thread any more."""
+    kept = review.Thread(id="a1", author="sato_k", body="first", pane="w3:p1", status="working")
+    closed = review.Thread(id="b2", author="tanaka_y", body="second", pane="w3:p2", status="idle")
+    app = ui_with_threads(monkeypatch, kept, closed)
+    async with app.run_test() as pilot:
+        await settled(app, pilot)
+        await pilot.press("space")
+        await pilot.pause()
+        app.show_statuses({"w3:p1": "idle"})  # the second team's tab is gone
+        await pilot.pause()
+        assert (kept.pane, kept.status) == ("w3:p1", "idle")
+        assert review.thread_stage(kept) == "working"
+        assert (closed.pane, closed.status) == ("", "")
+        assert review.thread_stage(closed) == ""
+
+
+# ---- fixing what was decided ----
+
+def ui_with_decisions(monkeypatch, *, mine=True):
+    """A board whose one merge request has a decided thread and an undecided one.
+
+    With what `f` would do recorded instead of done: the threads it hands
+    over to be fixed, and what it says when it hands over nothing.
+    """
+    decided = review.Thread(id="a1", author="sato_k", body="first")
+    open_still = review.Thread(id="b2", author="tanaka_y", body="second")
+    app = ui_with_threads(monkeypatch, decided, open_still)
+    app.rows[0].mr.mine = mine
+    review.REVIEWS_DIR.mkdir(parents=True)
+    review.review_path(app.rows[0].mr, decided).write_text("## 決定した方針\nA にする。\n")
+    review.review_path(app.rows[0].mr, open_still).write_text("## 要約\nまだ相談中。\n")
+    fixed: list[list[str]] = []
+    said: list[str] = []
+    monkeypatch.setattr(review.ReviewApp, "fix",
+                        lambda self, view, threads: fixed.append([th.id for th in threads]))
+    monkeypatch.setattr(app, "notify", lambda message, **k: said.append(message))
+    return app, fixed, said
+
+
+async def press_f(app, pilot, done):
+    await settled(app, pilot)
+    await pilot.press("f")
+    for _ in range(50):
+        if done():
+            return
+        await pilot.pause(0.05)
+
+
+@pytest.mark.asyncio
+async def test_f_sends_only_the_decided_threads_to_be_fixed(monkeypatch):
+    app, fixed, said = ui_with_decisions(monkeypatch)
+    async with app.run_test() as pilot:
+        await press_f(app, pilot, lambda: fixed)
+        assert fixed == [["a1"]]
+        assert said == []
+
+
+@pytest.mark.asyncio
+async def test_f_says_so_when_nothing_is_decided(monkeypatch):
+    app, fixed, said = ui_with_decisions(monkeypatch)
+    review.review_path(app.rows[0].mr, app.rows[0].threads[0]).write_text("## 要約\n相談中。\n")
+    async with app.run_test() as pilot:
+        await press_f(app, pilot, lambda: said)
+        assert said == [board.MESSAGES["nothing_decided"]["ja"].format(iid=412)]
+        assert fixed == []
+
+
+@pytest.mark.asyncio
+async def test_a_thread_already_fixed_is_not_sent_again(monkeypatch):
+    app, fixed, said = ui_with_decisions(monkeypatch)
+    review.review_path(app.rows[0].mr, app.rows[0].threads[0]).write_text(
+        "## 決定した方針\nA にする。\n\n## 対応結果\n丸めを直した。\n")
+    async with app.run_test() as pilot:
+        await press_f(app, pilot, lambda: said)
+        assert said == [board.MESSAGES["nothing_decided"]["ja"].format(iid=412)]
+        assert fixed == []
+
+
+@pytest.mark.asyncio
+async def test_someone_elses_merge_request_is_not_sent_to_be_fixed(monkeypatch):
+    app, fixed, said = ui_with_decisions(monkeypatch, mine=False)
+    async with app.run_test() as pilot:
+        await press_f(app, pilot, lambda: said)
+        assert said == [board.MESSAGES["fix_not_yours"]["ja"].format(iid=412)]
+        assert fixed == []
+
+
+def test_the_fix_goes_to_the_merge_requests_one_session(monkeypatch):
+    """Looked into side by side, fixed in one place."""
+    first = review.Thread(id="a1", author="sato_k", body="first")
+    second = review.Thread(id="b2", author="tanaka_y", body="second")
+    app, view, done = thread_board(monkeypatch, first, second)
+    sent: list[str] = []
+    monkeypatch.setattr(review.ReviewApp, "deliver",
+                        lambda self, row, prompt: sent.append(prompt) or True)
+
+    app._fix(view, [first])
+
+    assert len(sent) == 1
+    assert str(review.review_path(view.row.mr, first)) in sent[0]
+    assert str(review.review_path(view.row.mr, second)) not in sent[0]
+    assert done == []  # no team is asked to fix anything
+
+
+def test_the_fix_goes_to_the_issues_session_and_not_to_the_team(monkeypatch):
+    """The team only reads; the session that has the work is the one that edits."""
+    thread = review.Thread(id="a1", author="sato_k", body="first", pane="w5:lead")
+    app = app_with(monkeypatch, sessions={"ABC-123": "w1:p1"},
+                   statuses={"w1:p1": "idle", "w5:lead": "working"})
+    # The row points at its review session, as it does once it has one.
+    row = review.Row(mr(iid=412, branch="ABC-123/slug"),
+                     pane="w5:lead", status="working", temporary=True)
+    row.threads = [thread]
+    app.rows = [row]
+    sent: list[tuple[str, str]] = []
+    monkeypatch.setattr(review.ReviewApp, "deliver",
+                        lambda self, row, prompt: sent.append((row.pane, row.status)) or True)
+    monkeypatch.setattr(review.ReviewApp, "say", lambda self, m, severity="information": None)
+    monkeypatch.setattr(app, "call_from_thread", lambda fn, *a: fn(*a))
+    view = review.RowView(row)
+    monkeypatch.setattr(view, "refresh_row", lambda: None)
+
+    app._fix(view, [thread])
+
+    assert sent == [("w1:p1", "idle")]
+    assert row.pane == "w5:lead"  # the board's own row still shows the team
 
 
 # ---- the thumbs up a merge request and its threads already carry ----
@@ -877,6 +1711,80 @@ def test_every_open_thread_counts_on_your_own_merge_request():
     """On yours, a thread between two reviewers is still yours to land."""
     gl = gitlab_with(thread_of(("sato_k", 9), ("tanaka_y", 11)))
     assert [th.id for th in gl.threads(mr(mine=True))] == ["ffffff"]
+
+
+def test_a_thread_you_never_joined_counts_when_everyone_is_asked_for():
+    """A merge request you went looking for is read whole."""
+    gl = gitlab_with(thread_of(("sato_k", 9), ("tanaka_y", 11)))
+    threads = gl.threads(mr(mine=False), everyone=True)
+    assert [th.id for th in threads] == ["ffffff"]
+    assert threads[0].mine is False
+
+
+def test_a_thread_you_never_joined_does_not_wait_on_you(monkeypatch):
+    """Listed to be read, not answered: the people in it wait on each other."""
+    gl = gitlab_with(thread_of(("sato_k", 9), ("tanaka_y", 11)))
+    thread = gl.threads(mr(mine=False), everyone=True)[0]
+    assert thread.waiting_on_me is False
+    assert thread.joined is False
+
+
+def state_of(head) -> str:
+    """The state column of a row's head line."""
+    for key in ("state_settled", "state_yours", "state_theirs"):
+        for words in board.MESSAGES[key].values():
+            if words in head.plain:
+                return key
+    return "state_none"
+
+
+def test_a_thread_you_never_joined_has_no_state_of_yours(monkeypatch):
+    """Neither waiting on you nor on them: it is not your conversation."""
+    gl = gitlab_with(thread_of(("sato_k", 9), ("tanaka_y", 11)))
+    thread = gl.threads(mr(mine=False), everyone=True)[0]
+    assert state_of(review.ThreadView(mr(mine=False), thread).render_head()) == "state_none"
+    row = review.Row(mr(mine=False, resolved=False), opened=True)
+    row.threads = [thread]
+    assert state_of(review.RowView(row).render_head()) == "state_none"
+
+
+def test_one_thread_you_joined_gives_the_merge_request_a_state_again():
+    gl = gitlab_with(thread_of(("sato_k", 9), ("tanaka_y", 11))
+                     + thread_of(("sato_k", 9), ("you", 7), discussion_id="eeeeee55"))
+    threads = gl.threads(mr(mine=False), everyone=True)
+    assert [th.joined for th in threads] == [False, True]
+    assert state_of(review.ThreadView(mr(mine=False), threads[1]).render_head()) == "state_theirs"
+    row = review.Row(mr(mine=False, resolved=False), opened=True)
+    row.threads = threads
+    assert state_of(review.RowView(row).render_head()) == "state_theirs"
+
+
+def test_a_thread_on_your_own_merge_request_is_always_yours_to_follow():
+    gl = gitlab_with(thread_of(("sato_k", 9), ("tanaka_y", 11)))
+    thread = gl.threads(mr(mine=True))[0]
+    assert (thread.joined, thread.waiting_on_me) == (True, True)
+
+
+def test_a_thread_you_did_join_still_waits_on_you_when_everyone_is_asked_for():
+    gl = gitlab_with(thread_of(("you", 7), ("sato_k", 9)))
+    assert gl.threads(mr(mine=False), everyone=True)[0].waiting_on_me is True
+
+
+def test_a_merge_request_asked_for_by_url_is_read_with_everyones_threads(monkeypatch):
+    asked: list[bool] = []
+
+    def threads(self, m, *, everyone=False):
+        asked.append(everyone)
+        return []
+
+    monkeypatch.setattr(review.GitLab, "threads", threads)
+    app = app_with(monkeypatch)
+    found = review.Row(mr(iid=1, mine=False))
+    opened = review.Row(mr(iid=2, mine=False), opened=True)
+    app.read_one_rows_threads(found)
+    app.read_one_rows_threads(opened)
+    app.threads_of(opened)
+    assert asked == [False, True, True]
 
 
 def test_someone_elses_merge_request_with_none_of_your_threads_reads_settled():
@@ -1007,7 +1915,7 @@ def test_the_rows_are_read_at_once_not_one_after_another(monkeypatch):
     barrier = threading.Barrier(3, timeout=5)
     app = app_with(monkeypatch, statuses={})
     app.rows = [review.Row(mr(iid=i)) for i in (1, 2, 3)]
-    monkeypatch.setattr(review.GitLab, "threads", lambda self, m: barrier.wait() and [])
+    monkeypatch.setattr(review.GitLab, "threads", lambda self, m, **_: barrier.wait() and [])
     app.read_threads()  # raises BrokenBarrierError if the reads do not overlap
 
 
@@ -1016,7 +1924,7 @@ def test_a_row_that_fails_does_not_take_the_others_down(monkeypatch):
     app = app_with(monkeypatch, statuses={})
     app.rows = [review.Row(mr(iid=1)), review.Row(mr(iid=2))]
 
-    def answer_only_the_second(self, m):
+    def answer_only_the_second(self, m, **_):
         if m.iid == 1:
             raise httpx.HTTPError("down")
         return [review.Thread(id="b2", author="sato_k", body="why?")]
@@ -1134,7 +2042,7 @@ def ui_thread(monkeypatch):
                                  note_ids=(77, 78))]
     app.rows = [row]
     monkeypatch.setattr(app, "load", app.populate)
-    monkeypatch.setattr(review.GitLab, "threads", lambda self, m: [])
+    monkeypatch.setattr(review.GitLab, "threads", lambda self, m, **_: [])
     return app
 
 
@@ -1435,13 +2343,9 @@ def test_an_existing_session_is_brought_up_before_the_prompt_is_sent(monkeypatch
                         lambda self, pane: order.append(f"focus {pane}"))
     monkeypatch.setattr(review, "send_prompt",
                         lambda pane, prompt: order.append(f"send {pane}"))
-    monkeypatch.setattr(review.ReviewApp, "threads_of", lambda self, r: r.threads)
     monkeypatch.setattr(review.ReviewApp, "say", lambda self, m, severity="information": None)
 
-    view = review.RowView(row)
-    monkeypatch.setattr(view, "refresh_row", lambda: None)
-    monkeypatch.setattr(app, "call_from_thread", lambda fn, *a: fn(*a))
-    app._ask(view, None)
+    assert app.deliver(row, "fix these") is True
 
     assert order == ["focus w1:p1", "send w1:p1"]
 
@@ -1457,13 +2361,9 @@ def test_a_session_whose_tab_was_closed_is_started_again(monkeypatch):
                         lambda pane, prompt: started.append(f"send {pane}"))
     monkeypatch.setattr(review.ReviewApp, "open_session",
                         lambda self, r, prompt: started.append("start") or "w1:p9")
-    monkeypatch.setattr(review.ReviewApp, "threads_of", lambda self, r: r.threads)
     monkeypatch.setattr(review.ReviewApp, "say", lambda self, m, severity="information": None)
 
-    view = review.RowView(row)
-    monkeypatch.setattr(view, "refresh_row", lambda: None)
-    monkeypatch.setattr(app, "call_from_thread", lambda fn, *a: fn(*a))
-    app._ask(view, None)
+    assert app.deliver(row, "fix these") is True
 
     assert started == ["start"]
     assert row.pane == ""
@@ -1497,35 +2397,40 @@ def test_the_new_tab_is_brought_up_before_claude_is_started(monkeypatch):
     assert order.index(("tab", "focus")) < order.index(("start_claude",))
 
 
-@pytest.mark.asyncio
-async def test_a_busy_session_still_takes_you_to_it(ui, monkeypatch):
+def delivering(monkeypatch, *, seen: str, now: str):
+    """A row whose session the board last saw as `seen` and herdr now reports as `now`."""
+    app = app_with(monkeypatch, statuses={"w1:p1": now})
+    row = review.Row(mr(iid=412), pane="w1:p1", status=seen)
+    app.rows = [row]
+    sent: list[str] = []
+    went: list[str] = []
+    monkeypatch.setattr(review, "send_prompt", lambda pane, prompt: sent.append(pane))
+    monkeypatch.setattr(review.ReviewApp, "focus_session", lambda self, pane: went.append(pane))
+    monkeypatch.setattr(review.ReviewApp, "say", lambda self, m, severity="information": None)
+    return app, row, sent, went
+
+
+def test_a_busy_session_still_takes_you_to_it(monkeypatch):
     """Nothing can be sent mid-answer, but the tab is where you were going."""
+    app, row, sent, went = delivering(monkeypatch, seen="working", now="working")
+    assert app.deliver(row, "fix these") is False
+    assert went == ["w1:p1"]
+    assert sent == []  # a second question would stack on the first
+
+
+def test_a_session_that_has_since_finished_is_sent_to(monkeypatch):
+    """The row's status is from the last read, which may be minutes old."""
+    app, row, sent, went = delivering(monkeypatch, seen="working", now="idle")
+    assert app.deliver(row, "fix these") is True
+    assert sent == ["w1:p1"]
+
+
+@pytest.mark.asyncio
+async def test_enter_on_a_merge_request_does_not_wait_for_its_own_session(ui, monkeypatch):
+    """The threads go to sessions of their own, so a busy one holds nothing back."""
     ui.rows[0].pane = "w1:p1"
     ui.rows[0].status = "working"
     monkeypatch.setattr(review, "agent_statuses", lambda: {"w1:p1": "working"})
-    asked: list[str] = []
-    went: list[str] = []
-    monkeypatch.setattr(review.ReviewApp, "ask",
-                        lambda self, view, one=None: asked.append(view.row.mr.key))
-    monkeypatch.setattr(review.ReviewApp, "focus_session",
-                        lambda self, pane: went.append(pane))
-    async with ui.run_test() as pilot:
-        await settled(ui, pilot)
-        await pilot.press("enter")
-        for _ in range(50):
-            if went:
-                break
-            await pilot.pause(0.05)
-        assert went == ["w1:p1"]
-        assert asked == []  # a second question would stack on the first
-
-
-@pytest.mark.asyncio
-async def test_a_session_that_has_since_finished_is_sent_to(ui, monkeypatch):
-    """The row's status is from the last read, which may be minutes old."""
-    ui.rows[0].pane = "w1:p1"
-    ui.rows[0].status = "working"  # what the board last saw
-    monkeypatch.setattr(review, "agent_statuses", lambda: {"w1:p1": "idle"})
     asked: list[str] = []
     monkeypatch.setattr(review.ReviewApp, "ask",
                         lambda self, view, one=None: asked.append(view.row.mr.key))

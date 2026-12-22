@@ -328,6 +328,7 @@ MESSAGES: dict[str, dict[str, str]] = {
     "state_settled": {"en": "○ settled", "ja": "○ 解決済"},
     "state_yours": {"en": "● yours", "ja": "● 自分待ち"},
     "state_theirs": {"en": "◐ theirs", "ja": "◐ 相手待ち"},
+    "state_none": {"en": "-", "ja": "-"},
     "col_mr": {"en": "MR", "ja": "MR"},
     "col_issue": {"en": "Issue", "ja": "課題"},
     "col_state": {"en": "State", "ja": "状態"},
@@ -373,6 +374,49 @@ MESSAGES: dict[str, dict[str, str]] = {
     "temp_sessions_closed": {
         "en": "Closed {count} temporary session(s).",
         "ja": "一時セッションを {count} 件閉じました。",
+    },
+    # Where the looking-into of a thread stands. Each must fit
+    # COLUMNS["session"] less the space `pad` keeps.
+    "thread_starting": {"en": "◇ starting", "ja": "◇ 起動中"},
+    "thread_working": {"en": "◆ working", "ja": "◆ 調査中"},
+    "thread_waiting": {"en": "● discuss", "ja": "● 相談待ち"},
+    "thread_decided": {"en": "✔ decided", "ja": "✔ 方針決定"},
+    "fix_decided": {"en": "Fix what was decided", "ja": "決めた方針で修正させる"},
+    "threads_started": {
+        "en": "Handed {count} thread(s) of !{iid} to its team.",
+        "ja": "!{iid} のスレッド {count} 件の調査を、チームに渡しました。",
+    },
+    "threads_over_cap": {
+        "en": ("{left} thread(s) of !{iid} were not handed over: {cap} teammates "
+               "work at once. Press enter again when some have finished."),
+        "ja": ("!{iid} のスレッド {left} 件は渡していません。同時に調査するのは "
+               "{cap} 件までです。調査が終わってから、もう一度 enter を押してください。"),
+    },
+    "threads_all_covered": {
+        "en": "Every open thread of !{iid} already has a reading or a decided policy.",
+        "ja": "!{iid} の未解決スレッドは、すべて調査済みか方針が決まっています。",
+    },
+    "teammate_called": {
+        "en": "{name} is out of the team's list, so the lead was asked to call it. "
+              "Type nothing until its screen opens.",
+        "ja": "{name} は一覧から隠れているので、リーダーに呼び出しを頼みました。"
+              "画面が開くまで、入力せずにお待ちください。",
+    },
+    "teammate_not_back": {
+        "en": "{name} did not come back to the team's list. Ask the lead for it by name.",
+        "ja": "{name} が一覧に戻りませんでした。リーダーに名前を伝えて呼び出してください。",
+    },
+    "nothing_decided": {
+        "en": "!{iid} has no thread with a decided policy left to fix.",
+        "ja": "!{iid} には、方針が決まっていて未対応のスレッドがありません。",
+    },
+    "fix_not_yours": {
+        "en": "!{iid} is not your merge request, so there is nothing to fix.",
+        "ja": "!{iid} は自分の MR ではないため、修正は送りません。",
+    },
+    "fix_sent": {
+        "en": "Sent {count} decided thread(s) of !{iid} to its session to fix.",
+        "ja": "!{iid} の方針が決まったスレッド {count} 件の修正を、MR のセッションに送りました。",
     },
 }
 
