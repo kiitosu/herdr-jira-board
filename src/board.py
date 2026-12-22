@@ -268,6 +268,10 @@ MESSAGES: dict[str, dict[str, str]] = {
                          "ja": "相棒セッションを開きました"},
     "companion_resumed": {"en": "Resumed the companion session",
                           "ja": "相棒セッションを再開しました"},
+    "companion_moved": {"en": "Brought the companion session beside the board",
+                        "ja": "相棒セッションをボードの隣へ移しました"},
+    "gather_failed": {"en": "Could not bring the companion session beside the board: {error}",
+                      "ja": "相棒セッションをボードの隣へ移せませんでした: {error}"},
     "companion_failed": {"en": "Failed to open the companion session: {error}",
                          "ja": "相棒セッションを開けません: {error}"},
     "companion_focus_failed": {"en": "Cannot focus the companion session: {error}",
@@ -1293,13 +1297,14 @@ def start_claude(pane_id: str, name: str, *agent_args: str) -> dict:
 REVIEW_PANE_LABEL = "Review Board"
 
 
-def review_pane() -> str:
-    """The review board's pane in the board's own tab ("" when it is not open).
+def review_pane(tab_id: str = "") -> str:
+    """The review board's pane in a tab — the board's own unless one is named.
 
-    Found by its label rather than remembered, so the board can be restarted
-    with the review board already up and still know which pane that is.
+    "" when it is not open there. Found by its label rather than remembered,
+    so the board can be restarted with the review board already up and still
+    know which pane that is.
     """
-    tab_id = os.environ.get("HERDR_TAB_ID") or ""
+    tab_id = tab_id or os.environ.get("HERDR_TAB_ID") or ""
     try:
         panes = find_key(herdr("pane", "list"), "panes") or []
     except (subprocess.CalledProcessError, OSError):
@@ -1318,7 +1323,7 @@ def open_review_pane() -> str:
 
     Splitting downwards puts it beside whatever is already in the tab, not
     under the board alone, so this is called while the board is the only pane
-    there; the companion is then split off the board again and the tab reads
+    there; the companion is then put beside the board again and the tab reads
 
         [ board ][ companion ]
         [     review board   ]
@@ -1333,6 +1338,66 @@ def open_review_pane() -> str:
     if not pane_id:
         raise RuntimeError(t("no_pane_id", data=opened))
     return str(pane_id)
+
+
+def open_review_across(beside: str = "") -> str:
+    """Open the review board across the tab, around the pane beside the board.
+
+    `beside` is the companion's pane when it sits in the board's tab. It is
+    moved out to a tab of its own while the review board is split off, and
+    moved back next to the board after: herdr moves a pane with what runs in
+    it, so the companion's session goes on where it was. Closing the pane and
+    resuming the session did the same to the layout, but restarted Claude
+    and cleared the screen on every press. Moved back whether or not the
+    review board opened, so a failure never leaves the companion in a tab of
+    its own; herdr closes that tab once the pane has left it.
+    """
+    own_pane = os.environ.get("HERDR_PANE_ID")
+    if not own_pane:
+        raise RuntimeError(t("no_pane_env"))
+    tab_id = os.environ.get("HERDR_TAB_ID")
+    if not beside or not tab_id:
+        return open_review_pane()
+    herdr("pane", "move", beside, "--new-tab", "--no-focus")
+    try:
+        return open_review_pane()
+    finally:
+        bring_beside_board(beside)
+
+
+def bring_beside_board(pane_id: str) -> bool:
+    """Move a pane, with what runs in it, to the right of the board in the board's tab.
+
+    False, with nothing moved, when the board cannot say where it sits. A tab
+    the pane leaves empty is closed by herdr.
+    """
+    own_pane = os.environ.get("HERDR_PANE_ID")
+    tab_id = os.environ.get("HERDR_TAB_ID")
+    if not own_pane or not tab_id:
+        return False
+    herdr("pane", "move", pane_id, "--tab", tab_id, "--split", "right",
+          "--target-pane", own_pane, "--no-focus")
+    return True
+
+
+def gather_beside_board() -> bool:
+    """Bring a companion running in another tab, and its review board, to this board.
+
+    For a board opened somewhere new while the companion is still running
+    where the last board was. The companion's pane is moved, session and all.
+    The review board that sat with it is closed and opened again under this
+    board instead: it holds no state, and it has to be split off before the
+    companion arrives to span the tab. True when the companion was moved.
+    """
+    own_tab = os.environ.get("HERDR_TAB_ID") or ""
+    companion = companion_pane()
+    if not own_tab or not companion or companion["tab_id"] == own_tab:
+        return False
+    if old_review := review_pane(companion["tab_id"]):
+        herdr("pane", "close", old_review)
+        if not review_pane():
+            open_review_pane()
+    return bring_beside_board(companion["pane_id"])
 
 
 def open_companion() -> bool:
@@ -2147,6 +2212,18 @@ class BoardApp(WideKeys, App):
     def on_mount(self) -> None:
         self.action_refresh()
         self.set_interval(5, self.update_badges)
+        self.gather_companion()
+
+    @work(thread=True)
+    def gather_companion(self) -> None:
+        """Have the companion beside the board from the start, wherever it was running."""
+        try:
+            moved = gather_beside_board()
+        except Exception as e:  # noqa: BLE001
+            self.call_from_thread(self.notify, t("gather_failed", error=e), severity="error")
+            return
+        if moved:
+            self.call_from_thread(self.notify, t("companion_moved"))
 
     # ---- data loading
 
@@ -2668,6 +2745,12 @@ class BoardApp(WideKeys, App):
     def run_companion(self) -> None:
         try:
             if pane := companion_pane():
+                # The companion belongs beside the board. One still running
+                # in another tab — the board was closed and opened again
+                # somewhere else — is brought over, session and all, rather
+                # than left where the board would have to be taken to it.
+                if not self.in_own_tab(pane) and bring_beside_board(pane["pane_id"]):
+                    self.call_from_thread(self.notify, t("companion_moved"))
                 self.focus_pane(pane["pane_id"])
                 return
             self.call_from_thread(self.notify, t("companion_opening"))
@@ -2686,8 +2769,8 @@ class BoardApp(WideKeys, App):
         """Swap the pane beside the board between companion and review board.
 
         herdr cannot stack panes, so the two take turns in the one place next
-        to the board. Nothing is lost either way: the companion's conversation
-        is recorded and resumed, and the review board holds no state of its own.
+        to the board. Nothing is lost either way: the companion's pane is
+        moved, not closed, and the review board holds no state of its own.
         """
         if self._swapping_review:
             self.notify(t("review_swapping"))
@@ -2709,11 +2792,7 @@ class BoardApp(WideKeys, App):
                 # the tab. So the companion steps out and comes back after.
                 companion = companion_pane()
                 beside = bool(companion) and self.in_own_tab(companion)
-                if beside:
-                    herdr("pane", "close", companion["pane_id"])
-                open_review_pane()
-                if beside:
-                    open_companion()
+                open_review_across(companion["pane_id"] if beside else "")
                 message = t("review_opened")
         except Exception as e:  # noqa: BLE001
             self.call_from_thread(self.notify, t("review_failed", error=e), severity="error")
