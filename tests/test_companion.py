@@ -136,3 +136,145 @@ def test_open_companion_without_pane_env(monkeypatch):
     monkeypatch.delenv("HERDR_PANE_ID", raising=False)
     with pytest.raises(RuntimeError):
         board.open_companion()
+
+
+# ---- a companion running in another tab is brought beside the board ----
+
+def test_a_pane_is_brought_to_the_right_of_the_board_in_the_boards_tab(monkeypatch, in_board_pane):
+    herdr = FakeHerdr()
+    monkeypatch.setattr(board.subprocess, "run", herdr)
+
+    assert board.bring_beside_board("w1:pB") is True
+
+    assert herdr.calls == [["pane", "move", "w1:pB", "--tab", "w1:t5", "--split", "right",
+                            "--target-pane", "w1:p8", "--no-focus"]]
+
+
+def test_nothing_is_moved_when_the_board_cannot_say_where_it_sits(monkeypatch):
+    herdr = FakeHerdr()
+    monkeypatch.setattr(board.subprocess, "run", herdr)
+    monkeypatch.setenv("HERDR_PANE_ID", "w1:p8")
+    monkeypatch.delenv("HERDR_TAB_ID", raising=False)
+
+    assert board.bring_beside_board("w1:pB") is False
+
+    assert herdr.calls == []
+
+
+# ---- a board opened somewhere new gathers the companion and its review board ----
+
+class GatherHerdr:
+    """herdr with the companion running in another tab, with or without a review board."""
+
+    def __init__(self, review_with_companion=False, companion_tab="w1:t9"):
+        self.calls = []
+        self.panes = [
+            {"pane_id": "w1:p8", "tab_id": "w1:t5", "label": "Jira Board"},
+            {"pane_id": "w1:pB", "tab_id": companion_tab, "agent": "claude",
+             "cwd": "/data/repos/x", "agent_session": {"value": "sess-b"}},
+        ]
+        if review_with_companion:
+            self.panes.append({"pane_id": "w1:pR", "tab_id": companion_tab,
+                               "label": "Review Board"})
+
+    def __call__(self, cmd, capture_output=True, text=True, check=True):
+        args = list(cmd[1:])
+        if args[:2] != ["pane", "list"]:
+            self.calls.append(args)
+        if args[:2] == ["pane", "close"]:
+            self.panes = [p for p in self.panes if p["pane_id"] != args[2]]
+        if args[:2] == ["plugin", "pane"]:
+            payload = {"result": {"plugin_pane": {"pane": {"pane_id": "w1:pN"}}}}
+        else:
+            payload = {"result": {"panes": self.panes}}
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+
+
+def test_a_companion_in_another_tab_is_brought_to_the_new_board(monkeypatch, in_board_pane):
+    herdr = GatherHerdr()
+    monkeypatch.setattr(board.subprocess, "run", herdr)
+    board.save_companion("sess-b")
+
+    assert board.gather_beside_board() is True
+
+    assert herdr.calls == [["pane", "move", "w1:pB", "--tab", "w1:t5", "--split", "right",
+                            "--target-pane", "w1:p8", "--no-focus"]]
+
+
+def test_the_review_board_that_sat_with_it_is_opened_again_under_the_new_board(
+        monkeypatch, in_board_pane):
+    """Before the companion arrives, so that it spans the tab."""
+    herdr = GatherHerdr(review_with_companion=True)
+    monkeypatch.setattr(board.subprocess, "run", herdr)
+    board.save_companion("sess-b")
+
+    assert board.gather_beside_board() is True
+
+    assert [call[:3] for call in herdr.calls] == [
+        ["pane", "close", "w1:pR"], ["plugin", "pane", "open"], ["pane", "move", "w1:pB"]]
+
+
+def test_a_companion_already_beside_the_board_is_left_alone(monkeypatch, in_board_pane):
+    herdr = GatherHerdr(companion_tab="w1:t5")
+    monkeypatch.setattr(board.subprocess, "run", herdr)
+    board.save_companion("sess-b")
+
+    assert board.gather_beside_board() is False
+    assert herdr.calls == []
+
+
+def test_nothing_is_gathered_when_no_companion_is_running(monkeypatch, in_board_pane):
+    herdr = GatherHerdr()
+    monkeypatch.setattr(board.subprocess, "run", herdr)
+    board.save_companion("sess-closed")
+
+    assert board.gather_beside_board() is False
+    assert herdr.calls == []
+
+
+# ---- the review board opens around the companion, which keeps running ----
+
+def test_the_companion_is_moved_out_and_back_not_closed(monkeypatch, in_board_pane):
+    """A pane moved takes its session with it; one closed has to be resumed."""
+    herdr = FakeHerdr()
+    monkeypatch.setattr(board.subprocess, "run", herdr)
+
+    board.open_review_across("w1:pB")
+
+    assert [call[:2] for call in herdr.calls] == [
+        ["pane", "move"], ["plugin", "pane"], ["pane", "move"]]
+    assert herdr.calls[0] == ["pane", "move", "w1:pB", "--new-tab", "--no-focus"]
+    # Back beside the board, in the board's own tab.
+    assert herdr.calls[2] == ["pane", "move", "w1:pB", "--tab", "w1:t5", "--split", "right",
+                              "--target-pane", "w1:p8", "--no-focus"]
+    assert herdr.agent_starts() == []
+    assert not [call for call in herdr.calls if call[:2] == ["pane", "close"]]
+
+
+def test_the_review_board_opens_alone_when_no_companion_is_beside(monkeypatch, in_board_pane):
+    herdr = FakeHerdr()
+    monkeypatch.setattr(board.subprocess, "run", herdr)
+
+    board.open_review_across()
+
+    assert [call[:2] for call in herdr.calls] == [["plugin", "pane"]]
+
+
+def test_the_companion_comes_back_when_the_review_board_fails_to_open(monkeypatch, in_board_pane):
+    """Never left in a tab of its own."""
+    calls = []
+
+    def run(cmd, capture_output=True, text=True, check=True):
+        args = list(cmd[1:])
+        calls.append(args)
+        if args[:2] == ["plugin", "pane"]:
+            raise subprocess.CalledProcessError(1, cmd, output="", stderr="no such entrypoint")
+        return subprocess.CompletedProcess(cmd, 0, stdout="{}", stderr="")
+
+    monkeypatch.setattr(board.subprocess, "run", run)
+
+    with pytest.raises(subprocess.CalledProcessError):
+        board.open_review_across("w1:pB")
+
+    assert [call[:2] for call in calls] == [["pane", "move"], ["plugin", "pane"], ["pane", "move"]]
+    assert "--tab" in calls[2]

@@ -181,7 +181,7 @@ and when the board itself is closed.
 | `o` | Open the issue in the browser |
 | `t` | Change the card's status (picker with every transition, same-column ones included) |
 | `l` | Edit the card's phase labels (space ticks, enter applies) |
-| `c` | Open the companion session beside the board, or jump to it |
+| `c` | Open the companion session beside the board, or jump to it — one still running in another tab is moved beside the board first |
 | `v` | Swap the pane beside the board between the companion and the [review board](#review-board) |
 | `p` | Turn the session preview off / on |
 | `h` | Reveal the label-hidden cards (dimmed) / hide them again |
@@ -317,6 +317,12 @@ The board records its Claude session id, so once its pane (or the board itself)
 is closed, `c` brings the same conversation back through
 `claude --resume <session-id>`. A session Claude no longer knows — one that was
 closed before anything was said in it, for instance — is replaced by a fresh one.
+
+A companion still running in another tab — the board was closed and opened
+again somewhere else — is moved beside the new board as that board starts, with
+its session untouched. The review board that sat with it is closed there and
+opened again under the new board. `c` moves a companion in another tab the
+same way.
 
 ### Handing over to a launched session
 
