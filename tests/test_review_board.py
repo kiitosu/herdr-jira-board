@@ -178,10 +178,10 @@ def gitlab_with(payload) -> review.GitLab:
     return gl
 
 
-def test_only_unresolved_human_discussions_are_threads():
+def test_only_human_discussions_are_threads_and_the_resolved_come_last():
     gl = gitlab_with(
         [
-            {  # resolved: nothing left to answer
+            {  # resolved: listed, under the ones still open
                 "id": "aaaaaa11",
                 "notes": [{"body": "fix this", "resolvable": True, "resolved": True,
                            "author": {"username": "sato_k", "id": 9}}],
@@ -204,7 +204,9 @@ def test_only_unresolved_human_discussions_are_threads():
         ]
     )
     threads = gl.threads(mr())
-    assert [th.id for th in threads] == ["cccccc"]
+    assert [(th.id, th.resolved) for th in threads] == [("cccccc", False), ("aaaaaa", True)]
+    # Someone else wrote last in the resolved one, and it still waits on nobody.
+    assert threads[1].waiting_on_me is False
     only = threads[0]
     # The last voice is who is waiting; the first is where the thread hangs.
     assert only.author == "tanaka_y"
@@ -645,24 +647,11 @@ async def test_a_settled_merge_request_opens_and_says_it_is_settled(ui):
         assert view.thread_views == []
 
 
-@pytest.mark.asyncio
-async def test_a_settled_merge_request_is_not_sent_to_a_session(ui, monkeypatch):
-    """There are no open threads to read, so `enter` has nothing to send."""
-    ui.rows[0].mr.resolved = True
-    asked: list[str] = []
-    monkeypatch.setattr(review.ReviewApp, "ask", lambda self, view: asked.append(view.row.mr.key))
-    async with ui.run_test() as pilot:
-        await settled(ui, pilot)
-        await pilot.press("enter")
-        await pilot.pause()
-        assert asked == []
-
-
 # ---- putting throwaway sessions away ----
 
-def closing_app(monkeypatch, rows, temps, of_threads=None):
+def closing_app(monkeypatch, rows, temps, of_threads=None, statuses=None):
     """A board whose `x` records what it asked herdr to do, instead of doing it."""
-    app = app_with(monkeypatch, temps=temps, statuses={}, of_threads=of_threads)
+    app = app_with(monkeypatch, temps=temps, statuses=statuses or {}, of_threads=of_threads)
     app.rows = rows
     app.unread = set()  # as after a read of the board that reached everything
     calls: list[tuple[str, ...]] = []
@@ -744,6 +733,40 @@ def test_a_team_goes_with_its_session_once_the_merge_request_is_settled(monkeypa
     assert [c for c in calls if c[:2] == ("tab", "close")] == [("tab", "close", "w9:t1")]
     assert ("drop", "my-group-my-app-412") in calls
     assert ("drop", "my-group-my-app-412-9f3c1a") in calls
+
+
+def test_a_session_handed_a_thread_still_open_outlives_its_settled_row(monkeypatch):
+    """Settled as far as you go, with a thread between other people looked into."""
+    row = row_with_thread()
+    row.mr.mine, row.mr.resolved = False, True
+    row.threads[0].joined = False
+    app, calls = closing_app(
+        monkeypatch, [row], {"my-group-my-app-412": "w9:p1"},
+        of_threads={"my-group-my-app-412-9f3c1a": "w9:p1"},
+    )
+    app.action_close_temp()
+    assert calls == []
+
+
+def test_a_session_is_closed_once_the_thread_it_was_handed_is_resolved(monkeypatch):
+    """The thread is still on the board, among the resolved ones."""
+    row = row_with_thread()
+    row.mr.resolved = row.threads[0].resolved = True
+    app, calls = closing_app(
+        monkeypatch, [row], {"my-group-my-app-412": "w9:p1"},
+        of_threads={"my-group-my-app-412-9f3c1a": "w9:p1"},
+    )
+    app.action_close_temp()
+    assert ("tab", "close", "w9:t1") in calls
+    assert ("drop", "my-group-my-app-412-9f3c1a") in calls
+
+
+def test_a_session_that_is_working_is_not_closed(monkeypatch):
+    rows = [review.Row(mr(iid=412, resolved=True, mine=False))]
+    app, calls = closing_app(monkeypatch, rows, {"my-group-my-app-412": "w9:p1"},
+                             statuses={"w9:p1": "working"})
+    app.action_close_temp()
+    assert calls == []
 
 
 def test_no_thread_is_forgotten_before_the_board_has_been_read(monkeypatch):
@@ -1332,6 +1355,118 @@ def test_with_nothing_left_to_hand_over_enter_goes_to_the_team(monkeypatch):
     assert done == [("focus", "w5:lead")]
 
 
+def test_enter_on_someone_elses_merge_request_starts_a_session_on_the_diff(monkeypatch):
+    """Opened to be reviewed: its threads are not handed over with it."""
+    thread = review.Thread(id="a1", author="sato_k", body="first")
+    app, view, done = thread_board(monkeypatch, thread, mine=False, branch="ABC-123/slug")
+
+    app._ask(view, None)
+
+    assert [step[:2] for step in done] == [("launch", "mr-!412")]
+    assert done[0][2] == review.prompt_to_read(view.row.mr)
+    assert thread.pane == ""
+
+
+def test_enter_on_someone_elses_merge_request_goes_back_to_its_session(monkeypatch):
+    app, view, done = thread_board(monkeypatch, mine=False, statuses={"w5:lead": "idle"})
+    with_team(view)
+
+    app._ask(view, None)
+
+    assert done == [("focus", "w5:lead")]
+
+
+def test_someone_elses_branch_does_not_borrow_the_issues_session(monkeypatch):
+    app = app_with(monkeypatch, sessions={"ABC-123": "w1:p1"}, statuses={"w1:p1": "idle"})
+    app.rows = [review.Row(mr(branch="ABC-123/slug", mine=False))]
+    app.annotate()
+    assert app.rows[0].pane == ""
+
+
+def test_enter_on_your_own_with_nothing_open_starts_a_session_on_the_diff(monkeypatch):
+    resolved = review.Thread(id="a1", author="sato_k", body="first", resolved=True)
+    app, view, done = thread_board(monkeypatch, resolved)
+
+    app._ask(view, None)
+
+    assert [step[:2] for step in done] == [("launch", "mr-!412")]
+    assert done[0][2] == review.prompt_to_read(view.row.mr)
+
+
+def test_enter_on_your_own_with_nothing_open_goes_to_the_issues_session(monkeypatch):
+    app, view, done = thread_board(monkeypatch, branch="ABC-123/slug",
+                                   statuses={"w1:p1": "idle"})
+    monkeypatch.setattr(review, "load_sessions", lambda: {"ABC-123": "w1:p1"})
+
+    app._ask(view, None)
+
+    assert done == [("focus", "w1:p1")]
+
+
+def test_nothing_is_started_when_gitlab_cannot_say_what_is_open(monkeypatch):
+    thread = review.Thread(id="a1", author="sato_k", body="first")
+    app, view, done = thread_board(monkeypatch, thread)
+    monkeypatch.setattr(review.ReviewApp, "threads_of", lambda self, r: None)
+
+    app._ask(view, None)
+
+    assert done == []
+
+
+def test_a_resolved_thread_is_not_handed_over(monkeypatch):
+    thread = review.Thread(id="a1", author="sato_k", body="first", resolved=True)
+    app, view, done = thread_board(monkeypatch, thread)
+    said: list[str] = []
+    monkeypatch.setattr(review.ReviewApp, "say",
+                        lambda self, m, severity="information": said.append(m))
+
+    app._ask(view, thread)
+
+    assert done == []
+    assert said == [board.MESSAGES["thread_resolved"]["ja"]]
+
+
+def test_a_resolved_thread_the_team_has_is_still_gone_to(monkeypatch):
+    thread = review.Thread(id="a1", author="sato_k", body="first", resolved=True, pane="w3:p1")
+    app, view, done = thread_board(monkeypatch, thread, statuses={"w3:p1": "idle"})
+
+    app._ask(view, thread)
+
+    assert done == [("focus", "w3:p1")]
+
+
+def test_a_thread_joins_the_session_that_is_still_coming_up(monkeypatch):
+    """`enter` on the merge request, then on a thread of it: one tab, not two."""
+    import threading
+
+    thread = review.Thread(id="a1", author="sato_k", body="first")
+    statuses: dict[str, str] = {}
+    app, view, done = thread_board(monkeypatch, thread, mine=False, statuses=statuses)
+    coming_up, let_go = threading.Event(), threading.Event()
+
+    def slow_launch(label, cwd, prompt, *, name_base, env=None, **kwargs):
+        done.append(("launch", label))
+        coming_up.set()
+        assert let_go.wait(5)
+        statuses["w5:lead"] = "idle"
+        return "w5:lead", "", False, True
+
+    monkeypatch.setattr(review, "launch_agent_tab", slow_launch)
+    first = threading.Thread(target=app._ask, args=(view, None))
+    first.start()
+    assert coming_up.wait(5)
+    second = threading.Thread(target=app._ask, args=(view, thread))
+    second.start()
+    second.join(0.2)
+    assert second.is_alive()  # waiting for the tab, not making another
+    let_go.set()
+    first.join(5)
+    second.join(5)
+
+    assert [step[:2] for step in done] == [
+        ("launch", "mr-!412"), ("focus", "w5:lead"), ("send", "w5:lead")]
+
+
 def test_a_thread_on_its_way_to_the_team_is_held_by_key_until_it_is_there(monkeypatch):
     """`r` rebuilds every thread, so the mark on the thread itself is not enough."""
     thread = review.Thread(id="a1", author="sato_k", body="first")
@@ -1679,7 +1814,7 @@ def test_a_thread_shows_the_thumbs_up_it_has():
     assert "\N{THUMBS UP SIGN} 1" in head
 
 
-# ---- on someone else's merge request, only your own threads count ----
+# ---- on someone else's merge request, your own threads give the state ----
 
 def thread_of(*authors, discussion_id="ffffff66"):
     """One open discussion written by these users, in order."""
@@ -1687,12 +1822,6 @@ def thread_of(*authors, discussion_id="ffffff66"):
              "notes": [{"body": f"note {i}", "resolvable": True, "resolved": False,
                         "author": {"username": name, "id": uid}}
                        for i, (name, uid) in enumerate(authors)]}]
-
-
-def test_a_thread_you_never_joined_is_not_yours_to_answer():
-    """Two other people arguing on their merge request is not your review."""
-    gl = gitlab_with(thread_of(("sato_k", 9), ("tanaka_y", 11)))
-    assert gl.threads(mr(mine=False)) == []
 
 
 def test_a_thread_you_wrote_in_counts_on_someone_elses_merge_request():
@@ -1713,18 +1842,10 @@ def test_every_open_thread_counts_on_your_own_merge_request():
     assert [th.id for th in gl.threads(mr(mine=True))] == ["ffffff"]
 
 
-def test_a_thread_you_never_joined_counts_when_everyone_is_asked_for():
-    """A merge request you went looking for is read whole."""
-    gl = gitlab_with(thread_of(("sato_k", 9), ("tanaka_y", 11)))
-    threads = gl.threads(mr(mine=False), everyone=True)
-    assert [th.id for th in threads] == ["ffffff"]
-    assert threads[0].mine is False
-
-
-def test_a_thread_you_never_joined_does_not_wait_on_you(monkeypatch):
+def test_a_thread_you_never_joined_does_not_wait_on_you():
     """Listed to be read, not answered: the people in it wait on each other."""
     gl = gitlab_with(thread_of(("sato_k", 9), ("tanaka_y", 11)))
-    thread = gl.threads(mr(mine=False), everyone=True)[0]
+    thread = gl.threads(mr(mine=False))[0]
     assert thread.waiting_on_me is False
     assert thread.joined is False
 
@@ -1741,7 +1862,7 @@ def state_of(head) -> str:
 def test_a_thread_you_never_joined_has_no_state_of_yours(monkeypatch):
     """Neither waiting on you nor on them: it is not your conversation."""
     gl = gitlab_with(thread_of(("sato_k", 9), ("tanaka_y", 11)))
-    thread = gl.threads(mr(mine=False), everyone=True)[0]
+    thread = gl.threads(mr(mine=False))[0]
     assert state_of(review.ThreadView(mr(mine=False), thread).render_head()) == "state_none"
     row = review.Row(mr(mine=False, resolved=False), opened=True)
     row.threads = [thread]
@@ -1751,7 +1872,7 @@ def test_a_thread_you_never_joined_has_no_state_of_yours(monkeypatch):
 def test_one_thread_you_joined_gives_the_merge_request_a_state_again():
     gl = gitlab_with(thread_of(("sato_k", 9), ("tanaka_y", 11))
                      + thread_of(("sato_k", 9), ("you", 7), discussion_id="eeeeee55"))
-    threads = gl.threads(mr(mine=False), everyone=True)
+    threads = gl.threads(mr(mine=False))
     assert [th.joined for th in threads] == [False, True]
     assert state_of(review.ThreadView(mr(mine=False), threads[1]).render_head()) == "state_theirs"
     row = review.Row(mr(mine=False, resolved=False), opened=True)
@@ -1765,34 +1886,46 @@ def test_a_thread_on_your_own_merge_request_is_always_yours_to_follow():
     assert (thread.joined, thread.waiting_on_me) == (True, True)
 
 
-def test_a_thread_you_did_join_still_waits_on_you_when_everyone_is_asked_for():
-    gl = gitlab_with(thread_of(("you", 7), ("sato_k", 9)))
-    assert gl.threads(mr(mine=False), everyone=True)[0].waiting_on_me is True
-
-
-def test_a_merge_request_asked_for_by_url_is_read_with_everyones_threads(monkeypatch):
-    asked: list[bool] = []
-
-    def threads(self, m, *, everyone=False):
-        asked.append(everyone)
-        return []
-
-    monkeypatch.setattr(review.GitLab, "threads", threads)
+@pytest.mark.parametrize(
+    "opened, yours_resolved, theirs_resolved, expected",
+    [
+        # Commented on: your part is done, whatever is left between others.
+        (False, True, False, "state_settled"),
+        (False, False, True, "state_theirs"),
+        # Asked for by URL: opened to see what is open on it, whoever is in it.
+        (True, True, False, "state_none"),
+        (True, True, True, "state_settled"),
+    ],
+)
+def test_what_settles_someone_elses_merge_request(
+    monkeypatch, opened, yours_resolved, theirs_resolved, expected
+):
+    threads = [
+        review.Thread(id="a1", author="you", body="b", resolved=yours_resolved),
+        review.Thread(id="b2", author="sato_k", body="b", joined=False,
+                      resolved=theirs_resolved),
+    ]
+    monkeypatch.setattr(review.GitLab, "threads", lambda self, m: threads)
     app = app_with(monkeypatch)
-    found = review.Row(mr(iid=1, mine=False))
-    opened = review.Row(mr(iid=2, mine=False), opened=True)
-    app.read_one_rows_threads(found)
-    app.read_one_rows_threads(opened)
-    app.threads_of(opened)
-    assert asked == [False, True, True]
+    row = review.Row(mr(mine=False), opened=opened)
+    app.read_one_rows_threads(row)
+    assert state_of(review.RowView(row).render_head()) == expected
 
 
-def test_someone_elses_merge_request_with_none_of_your_threads_reads_settled():
-    row = review.Row(mr(mine=False, resolved=False))
-    row.threads = []
-    row.mr.resolved = not row.threads
-    head = review.RowView(row).render_head().plain
-    assert board.MESSAGES["state_settled"]["ja"] in head
+def test_a_resolved_thread_reads_settled_and_dim():
+    """Its reading may say it waits on you; resolved, it waits on nobody."""
+    thread = review.Thread(id="a1", author="sato_k", body="b", resolved=True,
+                           review="## 要約\n…")
+    head = review.ThreadView(mr(), thread).render_head()
+    assert state_of(head) == "state_settled"
+    assert board.MESSAGES["thread_waiting"]["ja"] not in head.plain
+    assert (str(head.style), head.spans) == ("dim", [])
+
+
+def test_a_resolved_thread_with_no_reading_does_not_offer_to_ask():
+    thread = review.Thread(id="a1", author="sato_k", body="b", resolved=True)
+    reading = review.ThreadView(mr(), thread).reading()
+    assert reading.plain == board.MESSAGES["thread_resolved"]["ja"]
 
 
 # ---- how long since it moved ----
@@ -1915,7 +2048,7 @@ def test_the_rows_are_read_at_once_not_one_after_another(monkeypatch):
     barrier = threading.Barrier(3, timeout=5)
     app = app_with(monkeypatch, statuses={})
     app.rows = [review.Row(mr(iid=i)) for i in (1, 2, 3)]
-    monkeypatch.setattr(review.GitLab, "threads", lambda self, m, **_: barrier.wait() and [])
+    monkeypatch.setattr(review.GitLab, "threads", lambda self, m: [barrier.wait()][:0])
     app.read_threads()  # raises BrokenBarrierError if the reads do not overlap
 
 
@@ -2094,58 +2227,9 @@ async def test_a_thread_without_comment_ids_opens_the_merge_request(ui_thread, m
 # ---- where `enter` takes you ----
 
 @pytest.mark.asyncio
-async def test_a_settled_merge_request_still_takes_you_to_its_session(ui, monkeypatch):
-    """`enter` on a settled row used to answer nothing, which reads as broken."""
-    ui.rows[0].mr.resolved = True
-    ui.rows[0].pane = "w1:p1"
-    monkeypatch.setattr(review, "agent_statuses", lambda: {"w1:p1": "idle"})
-    asked: list[str] = []
-    went: list[str] = []
-    monkeypatch.setattr(review.ReviewApp, "ask", lambda self, view: asked.append(view.row.mr.key))
-    monkeypatch.setattr(review.ReviewApp, "focus_session", lambda self, pane: went.append(pane))
-    async with ui.run_test() as pilot:
-        await settled(ui, pilot)
-        await pilot.press("enter")
-        for _ in range(50):
-            if went:
-                break
-            await pilot.pause(0.05)
-        assert went == ["w1:p1"]
-        assert asked == []  # there was nothing to send
-
-
-@pytest.mark.asyncio
-async def test_a_settled_merge_request_with_no_session_says_where_it_cannot_go(
-    ui, monkeypatch
-):
-    """Saying nothing is what made the key look dead in the first place."""
-    ui.rows[0].mr.resolved = True
-    ui.rows[0].pane = ""
-    said: list[str] = []
-    went: list[str] = []
-    monkeypatch.setattr(review.ReviewApp, "focus_session", lambda self, pane: went.append(pane))
-    monkeypatch.setattr(
-        review.ReviewApp, "say",
-        lambda self, message, severity="information": said.append(message),
-    )
-    async with ui.run_test() as pilot:
-        await settled(ui, pilot)
-        await pilot.press("enter")
-        for _ in range(50):
-            if said:
-                break
-            await pilot.pause(0.05)
-        assert said == [board.MESSAGES["no_session"]["ja"].format(iid=1)]
-        assert went == []
-
-
-@pytest.mark.asyncio
-async def test_an_unsettled_merge_request_is_still_sent_rather_than_just_opened(
-    ui, monkeypatch
-):
-    """Going to the session must not have replaced sending to it."""
-    ui.rows[0].mr.resolved = False
-    ui.rows[0].pane = "w1:p1"
+@pytest.mark.parametrize("resolved", [True, False])
+async def test_enter_answers_on_a_merge_request_settled_or_not(ui, monkeypatch, resolved):
+    ui.rows[0].mr.resolved = resolved
     asked: list[str] = []
     monkeypatch.setattr(review.ReviewApp, "ask", lambda self, view, one=None: asked.append(view.row.mr.key))
     async with ui.run_test() as pilot:
@@ -2301,35 +2385,18 @@ async def test_an_empty_box_closes_without_asking_gitlab_for_anything(ui_thread)
     assert ui_thread.opened == []
 
 
-@pytest.mark.asyncio
-async def test_a_settled_merge_request_you_went_to_find_is_still_sent(ui, monkeypatch):
-    """You opened it to have it read, so `enter` reads it rather than hunting
-    for a session that was never started."""
-    ui.rows[0].mr.resolved = True
-    ui.rows[0].opened = True
-    ui.rows[0].pane = ""
-    asked: list[str] = []
-    went: list[str] = []
-    monkeypatch.setattr(review.ReviewApp, "ask",
-                        lambda self, view, one=None: asked.append(view.row.mr.key))
-    monkeypatch.setattr(review.ReviewApp, "focus_session",
-                        lambda self, pane: went.append(pane))
-    async with ui.run_test() as pilot:
-        await settled(ui, pilot)
-        await pilot.press("enter")
-        for _ in range(50):
-            if asked:
-                break
-            await pilot.pause(0.05)
-        assert asked == [ui.rows[0].mr.key]
-        assert went == []
-
-
-def test_a_merge_request_with_nothing_open_is_sent_as_a_diff_to_read():
-    prompt = review.prompt_to_read(mr(iid=4179, author="sato_k"))
-    assert "!4179" in prompt
+def test_the_prompt_for_a_merge_request_carries_what_it_is():
+    prompt = review.prompt_to_read(mr(iid=4179, author="sato_k", mine=False, title="Add tax"))
+    assert "sato_k さんの MR !4179 をレビューしてください" in prompt
     assert "glab mr diff 4179 -R my-group/my-app" in prompt
-    assert mr().url in prompt
+    for detail in ("Add tax", mr().branch, mr().url):
+        assert detail in prompt
+
+
+def test_your_own_merge_request_is_not_asked_to_be_reviewed():
+    prompt = review.prompt_to_read(mr())
+    assert "レビューしてください" not in prompt
+    assert "ファイルの編集はしないでください" in prompt
 
 
 def test_an_existing_session_is_brought_up_before_the_prompt_is_sent(monkeypatch):

@@ -10,8 +10,9 @@ one is about the merge requests hanging off them: which still have unresolved
 threads, and what the session for that issue has made of them.
 
 The board never summarises anything itself. It collects merge requests from
-GitLab, shows them, and hands a merge request's unresolved threads to one
-Claude session, which leads a team with a teammate to each thread; a teammate
+GitLab, shows them, and gives each merge request one Claude session, which
+leads a team with a teammate to each thread it is handed — every open one on
+your own merge request, one at a time on someone else's; a teammate
 writes its reading to a file under the plugin's state directory, and the
 board reads that file back. What is decided there is then handed to the
 session that edits the merge request, to fix. Nothing here calls a model.
@@ -23,6 +24,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -140,7 +142,7 @@ def is_bot(author: dict) -> bool:
 
 @dataclass
 class Thread:
-    """One unresolved discussion on a merge request.
+    """One discussion on a merge request.
 
     A row of its own on the board, under its merge request: it is read, sent
     and answered on its own, so it keeps its own open state and reading.
@@ -161,6 +163,9 @@ class Thread:
     # you wrote in it. One that is neither is listed to be read, and whose
     # turn it is in there is not a state of yours.
     joined: bool = True
+    # Resolved on GitLab. Listed so it can be read again, and left out of
+    # everything that hands work over.
+    resolved: bool = False
     expanded: bool = False
     asked_at: str = ""  # when the board last sent it; "" = never this run
     review: str = ""  # what the session wrote about this thread
@@ -228,6 +233,11 @@ class Row:
     # honest if it knows which discussions are really waiting on an answer.
     # Each one is a row under this one, with its own state.
     threads: list[Thread] = field(default_factory=list)
+
+    @property
+    def open_threads(self) -> list[Thread]:
+        """The threads nobody has resolved yet: the ones there is work in."""
+        return [thread for thread in self.threads if not thread.resolved]
 
 
 class GitLab:
@@ -308,10 +318,11 @@ class GitLab:
         author = (raw.get("author") or {}).get("id")
         return self._mr(project, raw, mine=author == self.cfg.author_id)
 
-    def threads(self, mr: MergeRequest, *, everyone: bool = False) -> list[Thread]:
-        """The unresolved discussions on one merge request, oldest first.
+    def threads(self, mr: MergeRequest) -> list[Thread]:
+        """The discussions on one merge request: the open ones, then the resolved.
 
-        `everyone` keeps the discussions you never wrote in as well.
+        Oldest first within each, and whoever wrote in them: `joined` says
+        which are yours to follow.
         """
         pending: list[tuple[Thread, int]] = []  # threads waiting on a reaction read
         raw = self._get(
@@ -332,18 +343,9 @@ class GitLab:
             ]
             if not real:
                 continue
-            # On someone else's merge request, only the threads you are in are
-            # yours to answer. A discussion between other people is not waiting
-            # on you whoever wrote last, and counting it would have the row
-            # wait on a conversation you never joined. A merge request left
-            # with none of your threads open is settled, as far as you go.
-            # One you asked for by URL is the exception: you went looking for
-            # it to read what is open on it, whoever is talking.
             joined = any(
                 (n.get("author") or {}).get("id") == self.cfg.author_id for n in real
             )
-            if not mr.mine and not everyone and not joined:
-                continue
             # A comment of your own is not a thread. GitLab marks one left with
             # `Comment` rather than `Start thread` as an individual note, and
             # your own asks nothing of anyone. Someone else's still counts: a
@@ -356,14 +358,14 @@ class GitLab:
             # the diff carries no `resolved` at all, and reading its absence as
             # "settled" would drop every question asked off the diff.
             resolvable = [n for n in real if n.get("resolvable")]
-            if resolvable and all(n.get("resolved") for n in resolvable):
-                continue
+            resolved = bool(resolvable) and all(n.get("resolved") for n in resolvable)
             first = real[0]
             last = real[-1]
             # A thread you never wrote in, on someone else's merge request, is
             # listed to be read and not to be answered: whoever wrote last, it
-            # is the people in it who are waiting on each other.
-            waiting_on_me = (mr.mine or joined) and (
+            # is the people in it who are waiting on each other. A resolved one
+            # waits on nobody.
+            waiting_on_me = not resolved and (mr.mine or joined) and (
                 (last.get("author") or {}).get("id") != self.cfg.author_id
             )
             author = str((last.get("author") or {}).get("username") or "")
@@ -379,6 +381,7 @@ class GitLab:
                     mine=(first.get("author") or {}).get("id") == self.cfg.author_id,
                     waiting_on_me=waiting_on_me,
                     joined=mr.mine or joined,
+                    resolved=resolved,
                     note_ids=tuple(
                         n["id"] for n in real if isinstance(n.get("id"), int)
                     ),
@@ -399,7 +402,7 @@ class GitLab:
                 thread.waiting_on_me = False
 
         in_parallel(settle, pending)
-        return out
+        return sorted(out, key=lambda thread: thread.resolved)
 
     def awards(self, mr: MergeRequest, note_id: int) -> list[dict]:
         """The reactions on one comment; empty when the read fails.
@@ -490,19 +493,26 @@ def read_review(mr: MergeRequest, thread: Thread) -> str:
 
 
 def prompt_to_read(mr: MergeRequest) -> str:
-    """What the board sends about a merge request with nothing open on it.
+    """What the board sends to a session started for the merge request itself.
 
-    A merge request you went and found is one you have been asked to read, so
+    Someone else's is opened to be reviewed, your own to be talked over, so
     the session starts from the diff rather than from a thread. Nothing is
     written to a file: with no thread to hang it under the board has nowhere
     to show it, and the reading belongs in the session's own tab.
     """
+    if mr.mine:
+        ask = [f"自分の MR !{mr.iid} について相談します。差分を読んで、内容を把握してください。",
+               "ファイルの編集はしないでください。MR への投稿もしないでください。"]
+    else:
+        ask = [f"{mr.author} さんの MR !{mr.iid} をレビューしてください。差分から読んでください。",
+               "気づいた点はこのセッションに書いてください。MR への投稿はしないでください。"]
     return "\n".join([
-        f"{mr.author} さんの MR !{mr.iid} をレビューしてください。",
-        "未解決のコメントはないので、差分から読んでください。",
-        f"差分は glab mr diff {mr.iid} -R {mr.project} で取れます。",
-        "気づいた点はこのセッションに書いてください。MR への投稿はしないでください。",
+        *ask,
+        f"差分は glab mr diff {mr.iid} -R {mr.project}、",
+        f"コメントは glab mr view {mr.iid} -R {mr.project} --comments で読めます。",
         "",
+        f"タイトル: {mr.title}",
+        f"ブランチ: {mr.branch}",
         f"MR: {mr.url}",
     ])
 
@@ -883,7 +893,7 @@ class Line(Vertical, can_focus=True):
 
 
 class ThreadView(Line):
-    """One unresolved discussion, under the merge request it belongs to."""
+    """One discussion, under the merge request it belongs to."""
 
     def __init__(self, mr: MergeRequest, thread: Thread):
         super().__init__(classes="thread")
@@ -925,7 +935,9 @@ class ThreadView(Line):
         text = Text()
         text.append("▾ " if th.expanded else "▸ ")
         text.append(pad(th.id, 8), style="bold")
-        if not th.joined:
+        if th.resolved:
+            text.append(pad(t("state_settled"), COLUMNS["state"]))
+        elif not th.joined:
             # Nobody in it is waiting on you, and you are waiting on nobody.
             text.append(pad(t("state_none"), COLUMNS["state"]), style="dim")
         else:
@@ -936,14 +948,16 @@ class ThreadView(Line):
         text.append(pad(th.author, 16), style="cyan" if th.mine else "yellow")
         text.append(pad(thumbs_label(th.thumbs), COLUMNS["thumbs"]), style="green")
         # Under the merge request's session column: this thread's own session.
-        stage = thread_stage(th)
+        # A resolved one has none to show: nothing in it is waiting any more.
+        stage = "" if th.resolved else thread_stage(th)
         text.append(pad(t(f"thread_{stage}") if stage else "", COLUMNS["session"]),
                     style=STAGE_STYLES.get(stage, "dim"))
         if where := th.where():
             text.append(f"{where}  ", style="dim")
         first = th.body.splitlines()[0] if th.body.splitlines() else ""
         text.append(first[:120])
-        return text
+        # The whole line, so the open threads above it stand out.
+        return Text(text.plain, style="dim") if th.resolved else text
 
     def quoted(self) -> Text:
         """The comment itself, as it was written."""
@@ -954,13 +968,15 @@ class ThreadView(Line):
         th = self.thread
         if th.review:
             return Markdown(th.review)
+        if th.resolved:
+            return Text(t("thread_resolved"), style="dim")
         if th.asked_at:
             return Text(t("review_pending", at=th.asked_at), style="green")
         return Text(t("review_absent"), style="dim")
 
 
 class RowView(Line):
-    """One merge request: its line, and its open threads as rows under it."""
+    """One merge request: its line, and its threads as rows under it."""
 
     def __init__(self, row: Row):
         super().__init__()
@@ -969,8 +985,8 @@ class RowView(Line):
 
     def compose(self) -> ComposeResult:
         yield self.head
-        # A merge request with nothing open still opens, and says why: a row
-        # that answers a key with an empty box looks broken.
+        # A merge request with no thread at all still opens, and says so: a
+        # row that answers a key with an empty box looks broken.
         inside = self.thread_views or [Static(Text(t("review_settled"), style="dim"))]
         self.body_box = Vertical(*inside, classes="body")
         yield self.body_box
@@ -1010,7 +1026,7 @@ class RowView(Line):
             # One thread waiting on you is enough: the merge request is yours
             # to move, whatever the others are waiting for.
             text.append(pad(t("state_yours"), COLUMNS["state"]), style="yellow")
-        elif row.threads and not any(th.joined for th in row.threads):
+        elif row.open_threads and not any(th.joined for th in row.open_threads):
             # Every thread left open is between other people.
             text.append(pad(t("state_none"), COLUMNS["state"]), style="dim")
         else:
@@ -1105,6 +1121,9 @@ class ReviewApp(WideKeys, App):
         # threads are handed over or its fixes are sent, a thread's own key
         # while that thread is on its way to the team.
         self.asking: set[str] = set()
+        # One lock to a merge request, held while its review session is
+        # started: see `launching`.
+        self.launch_locks: dict[str, threading.Lock] = {}
         # Key prefixes of the threads the last read could not account for: a
         # project GitLab would not list, a merge request whose discussions
         # would not load. A thread missing from the board for that reason is
@@ -1205,7 +1224,7 @@ class ReviewApp(WideKeys, App):
 
         GitLab's own `blocking_discussions_resolved` counts a bot's report as
         a discussion waiting on an answer, and the board does not: a row could
-        say 未解決 and then open with nothing in it. One call per merge request
+        say 未解決 and then open with nothing open in it. One call per merge request
         buys a badge that means what it shows, and the calls go out together
         so ten of them cost about what one does.
         """
@@ -1214,11 +1233,17 @@ class ReviewApp(WideKeys, App):
     def read_one_rows_threads(self, row: Row) -> None:
         """Settle one row's threads. Runs beside the other rows'."""
         try:
-            row.threads = self.gitlab.threads(row.mr, everyone=row.opened)
+            row.threads = self.gitlab.threads(row.mr)
         except httpx.HTTPError:
             self.unread.add(f"{row.mr.key}-")
             return  # leave GitLab's own answer standing for this one
-        row.mr.resolved = not row.threads
+        # A merge request you commented on is settled once every thread you
+        # are in is: what other people have left between them is listed, but
+        # your part of the review is done. One you asked for by URL was opened
+        # to see what is open on it, so there every open thread counts.
+        row.mr.resolved = not any(
+            thread.joined or row.opened for thread in row.open_threads
+        )
 
     def annotate(self) -> None:
         """Fill in each row's session and whatever the session already wrote."""
@@ -1229,7 +1254,9 @@ class ReviewApp(WideKeys, App):
         for row in self.rows:
             pane = temps.get(row.mr.key, "")
             row.temporary = bool(pane)
-            if not pane and row.mr.issue_key:
+            # Only your own: the issue's session is where you do the work, and
+            # a review of someone else's branch does not belong in it.
+            if not pane and row.mr.mine and row.mr.issue_key:
                 pane = sessions.get(row.mr.issue_key, "")
             # A recorded pane whose agent is gone is not a session any more:
             # keeping it would make `enter` send into a closed pane.
@@ -1378,9 +1405,11 @@ class ReviewApp(WideKeys, App):
 
         Counted once per read of the board: closing a row and opening it
         again shows what was counted the first time, rather than paying for
-        it twice. A refresh builds new threads, so it counts afresh.
+        it twice. A refresh builds new threads, so it counts afresh. The
+        resolved ones are not counted: a long review has dozens, at a request
+        per comment.
         """
-        todo = [t for t in row.threads if t.thumbs is None]
+        todo = [t for t in row.open_threads if t.thumbs is None]
         in_parallel(lambda thread: self.count_one_thread(row, thread), todo)
         if todo:
             self.call_from_thread(self.show_thumbs, row)
@@ -1395,12 +1424,13 @@ class ReviewApp(WideKeys, App):
                 view.refresh_row()
                 return
 
-    def threads_of(self, row: Row) -> list[Thread]:
+    def threads_of(self, row: Row) -> list[Thread] | None:
+        """The merge request's threads as they are now; None when GitLab failed."""
         try:
-            return self.gitlab.threads(row.mr, everyone=row.opened)
+            return self.gitlab.threads(row.mr)
         except httpx.HTTPError as e:
             self.say(t("gitlab_failed", detail=str(e)[:120]), severity="error")
-            return []
+            return None
 
     def action_scroll_body(self, lines: int) -> None:
         """Move the board a line at a time, for reading a long open row."""
@@ -1489,13 +1519,11 @@ class ReviewApp(WideKeys, App):
         self.load()
 
     def action_ask(self) -> None:
-        """Hand threads to the merge request's team, or go to the team.
+        """Bring up the session for what the cursor is on, starting it if need be.
 
-        From a thread's row, that thread alone; from the merge request's
-        line, every thread of it nobody is on yet. A settled merge request
-        has nothing to look into, but the session is still where the user
-        was heading: `enter` used to answer a settled row with nothing at
-        all, which reads as a dead key.
+        From a thread's row, the teammate that has the thread. From the merge
+        request's line, the merge request's own session; on one of yours,
+        every open thread nobody is on yet is handed to its team as well.
         """
         line = self.current
         view = self.current_row
@@ -1511,12 +1539,6 @@ class ReviewApp(WideKeys, App):
                 return
             self.asking.add(line.key)
             self.ask(view, line.thread)
-            return
-        # A merge request you went and found is one you mean to read, so the
-        # key starts a session on it even with nothing open. Everywhere else
-        # a settled row has nothing to send, and only brings its session up.
-        if view.row.mr.resolved and not view.row.opened:
-            self.go_to_session(view.row)
             return
         if view.row.mr.key in self.asking:
             return
@@ -1546,43 +1568,38 @@ class ReviewApp(WideKeys, App):
                 self.go_to_teammate(one.pane, one)
                 self.call_from_thread(view.refresh_row)
                 return
+            if one.resolved:
+                self.say(t("thread_resolved"))
+                return
             # One thread is handed over as it is read on screen.
             self.investigate(view, [one])
             return
+        # Someone else's merge request is opened to be reviewed as a whole;
+        # its threads are looked into one at a time, from their own rows.
+        if not row.mr.mine:
+            self.go_or_start(view)
+            return
         # The whole merge request is fetched again first, so a row left open
         # for an hour does not start teammates for comments since answered.
-        still_open = {thread.id for thread in self.threads_of(row)}
-        if not still_open:
-            if not row.opened:
-                self.say(t("no_open_threads", iid=row.mr.iid))
-            elif self.deliver(row, prompt_to_read(row.mr)):
-                row.expanded = True
-                self.call_from_thread(view.refresh_row)
-                self.say(t("asked", iid=row.mr.iid))
+        latest = self.threads_of(row)
+        if latest is None:
             return
+        still_open = {thread.id for thread in latest if not thread.resolved}
         statuses = agent_statuses()
-        for thread in row.threads:
+        for thread in row.open_threads:
             self.settle_thread_pane(thread, statuses)
         # Not the threads the team already has, and not the ones already
         # decided: those need the user, not another teammate.
         todo = [
-            thread for thread in row.threads
+            thread for thread in row.open_threads
             if thread.id in still_open and not thread.pane and not thread.starting
             and thread_key(row.mr, thread) not in self.asking
             and not is_decided(read_review(row.mr, thread))
         ]
         if not todo:
-            row.expanded = True
-            self.call_from_thread(view.refresh_row)
-            # Nothing left to hand over, and the team is where the user was
-            # heading: the talking-over happens there.
-            if lead := self.team_pane(row):
-                self.focus_session(lead)
-                # The merge request's line is the lead's: whichever teammate
-                # was looked at last, this key lands on the lead's own screen.
-                self.show_lead(lead)
-            else:
-                self.say(t("threads_all_covered", iid=row.mr.iid))
+            # Nothing left to hand over, and the session is where the user
+            # was heading: the talking-over happens there.
+            self.go_or_start(view)
             return
         # The ones waiting on you first: when the limit cuts the list short,
         # a thread whose turn is the other side's is the one that can wait.
@@ -1594,10 +1611,52 @@ class ReviewApp(WideKeys, App):
             self.say(t("threads_over_cap", iid=row.mr.iid, left=left,
                        cap=TEAMMATES_AT_ONCE), severity="warning")
 
+    def go_or_start(self, view: RowView) -> None:
+        """Bring up the merge request's session, or start one that reads the diff.
+
+        On your own merge request the issue's session will do when there is
+        no review session: that is where its work is.
+        """
+        row = view.row
+        sent = ""
+        with self.launching(row):
+            lead = self.team_pane(row)
+            pane = lead
+            if not pane and row.mr.mine and row.mr.issue_key:
+                pane = self.issue_row(row).pane
+            if pane:
+                self.focus_session(pane)
+                if lead:
+                    # The merge request's line is the lead's: whichever
+                    # teammate was looked at last, this key lands on the
+                    # lead's own screen.
+                    self.show_lead(lead)
+                return
+            try:
+                sent = self.open_review_session(row, prompt_to_read(row.mr))
+            except RuntimeError as e:
+                self.say(str(e), severity="error")
+            except subprocess.CalledProcessError as e:
+                self.say(t("send_failed", detail=(e.stderr or "").strip()[:120]),
+                         severity="error")
+        self.call_from_thread(view.refresh_row)
+        if sent:
+            self.say(t("asked", iid=row.mr.iid))
+
+    def launching(self, row: Row) -> threading.Lock:
+        """What to hold while a merge request's review session may be started.
+
+        A session takes the better part of a minute to come up, and `enter`
+        on another line of the same merge request is taken meanwhile. The
+        second one waits here and finds the session there, rather than
+        starting a tab of its own.
+        """
+        return self.launch_locks.setdefault(row.mr.key, threading.Lock())
+
     def threads_at_work(self) -> int:
         """How many threads a teammate is looking into right now."""
         return sum(
-            1 for row in self.rows for thread in row.threads
+            1 for row in self.rows for thread in row.open_threads
             if thread_stage(thread) in ("starting", "working")
         )
 
@@ -1651,14 +1710,15 @@ class ReviewApp(WideKeys, App):
         not land — Claude Code's folder-trust question, which only the user
         can answer.
         """
-        if lead := self.team_pane(row):
-            # The tab first, as `deliver` does: the user watches the prompt
-            # arrive instead of a board that looks like it did nothing.
-            self.focus_session(lead)
-            self.show_lead(lead)
-            send_prompt(lead, prompt)
-            return lead
-        return self.open_review_session(row, prompt)
+        with self.launching(row):
+            if lead := self.team_pane(row):
+                # The tab first, as `deliver` does: the user watches the prompt
+                # arrive instead of a board that looks like it did nothing.
+                self.focus_session(lead)
+                self.show_lead(lead)
+                send_prompt(lead, prompt)
+                return lead
+            return self.open_review_session(row, prompt)
 
     def go_to_teammate(self, pane: str, thread: Thread) -> None:
         """Bring up the team's tab and, in it, the screen of this thread's teammate.
@@ -1886,7 +1946,7 @@ class ReviewApp(WideKeys, App):
         # Read now rather than taken from the row: the files are only polled
         # for a merge request that is open on screen.
         decided = []
-        for thread in row.threads:
+        for thread in row.open_threads:
             review = read_review(row.mr, thread)
             # A thread the session has already reported on is done; sending
             # it again would have the session fix what it has fixed.
@@ -1956,18 +2016,6 @@ class ReviewApp(WideKeys, App):
             row.pane = ""
         return row.pane
 
-    @work(thread=True)
-    def go_to_session(self, row: Row) -> None:
-        """Bring up a row's session with nothing to send it.
-
-        Off the UI thread because it shells out to herdr twice, and a
-        board that stops answering keys mid-jump is worse than a slow one.
-        """
-        if not self.live_pane(row):
-            self.say(t("no_session", iid=row.mr.iid))
-            return
-        self.focus_session(row.pane)
-
     def focus_session(self, pane: str) -> None:
         """Bring the tab holding this pane to the front."""
         try:
@@ -1978,11 +2026,11 @@ class ReviewApp(WideKeys, App):
             self.say(t("focus_failed", detail=str(e)[:120]), severity="warning")
 
     def open_session(self, row: Row, prompt: str) -> str:
-        """Start the session this merge request should be discussed in.
+        """Start the session a fix to this merge request is sent to.
 
-        Its own issue's session when the branch names one, so the reading lands
-        in the conversation that already has the work; a throwaway session
-        otherwise, which is the only sensible home for someone else's branch.
+        Its own issue's session when the branch names one, so the fix lands in
+        the conversation that already has the work; the merge request's review
+        session otherwise.
 
         Returns the pane, or "" when the session came up but the prompt did
         not land — Claude Code's folder-trust question, which only the user
@@ -2025,11 +2073,14 @@ class ReviewApp(WideKeys, App):
         return self.cfg.gitlab.dir_of(mr.project)
 
     def action_close_temp(self) -> None:
-        """Close throwaway sessions whose merge request has nothing left open.
+        """Close throwaway sessions whose merge request is settled.
 
         A team goes with its session: the teammates live in that one tab, so
-        it stays for as long as any thread of the merge request is open,
-        however far the talk has got — decided is not answered. A thread
+        it stays for as long as any thread it was handed is open, however far
+        the talk has got — decided is not answered. On a merge request you
+        commented on that can be a thread between other people, which leaves
+        the row itself settled. A session in the middle of an answer stays
+        too, whatever it was started for. A thread
         that is no longer open is only forgotten, so that the same thread
         coming back is handed over afresh.
         """
@@ -2039,8 +2090,11 @@ class ReviewApp(WideKeys, App):
             self.notify(t("no_temp_sessions"))
             return
         live = {r.mr.key for r in self.rows if not r.mr.resolved}
-        drop = [key for key in temps if key not in live]
-        open_threads = {thread_key(r.mr, th) for r in self.rows for th in r.threads}
+        open_threads = {thread_key(r.mr, th) for r in self.rows for th in r.open_threads}
+        statuses = agent_statuses() or {}
+        in_use = {of_threads[key] for key in open_threads if key in of_threads}
+        in_use |= {pane for pane, status in statuses.items() if status == "working"}
+        drop = [key for key, pane in temps.items() if key not in live and pane not in in_use]
         # A thread the last read could not account for is not known to be
         # closed, and forgetting it would have `enter` hand it over twice.
         unread = tuple(self.unread)

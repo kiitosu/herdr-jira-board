@@ -12,7 +12,7 @@ The board top left, its companion session top right, the review board
 across the bottom — one herdr tab. The companion is a Claude session that
 reads the board and the sessions it started, so you can ask how an issue is
 going without opening each one. The review board lists the merge requests you
-wrote and the ones you commented on, opens them into their unresolved threads,
+wrote and the ones you commented on, opens them into their threads,
 has a team of Claude agents look into them, a teammate to each thread, and
 hands what you decide there to the session that already has the work.
 
@@ -401,8 +401,9 @@ discussion, are left out — neither is a review.
 
 Whose turn it is comes from who wrote last in each thread: a thread nobody has
 answered since someone else wrote is yours (`● yours`), one you answered last
-is theirs (`◐ theirs`), and a merge request with no thread left open is
-settled (`○ settled`). One thread waiting on you makes the whole row yours.
+is theirs (`◐ theirs`), and a merge request of yours with no thread left open
+is settled (`○ settled`); other people's are below. One thread waiting on you
+makes the whole row yours.
 
 A reaction of yours on the last comment answers it too. Any emoji counts:
 👍 is the usual one, but 👀 and 🙏 close a point just as plainly, and a row
@@ -416,14 +417,16 @@ asks for a reply, so your own plain comment is counted as nobody's turn.
 Someone else's still counts: a question is a question whichever button they
 pressed.
 
-On someone else's merge request only the threads you wrote in are counted. A
-discussion between two other people is not waiting on you whoever wrote last,
-and one whose points you have all answered reads as settled — your part of
-that review is done, whatever is left between them. A merge request you asked
-for by URL is the exception: every open thread on it is listed, whoever wrote
-in it. One you never wrote in is listed to be read: its state is `-`, since
-whose turn it is in there is not yours to keep track of, and a merge request
-whose open threads are all like that reads `-` too.
+Every thread is listed, whoever wrote in it. On someone else's merge request,
+an open one you never wrote in is there to be read: its state is `-`, since
+whose turn it is in there is not yours to keep track of. A merge request you
+commented on is settled once the threads you wrote in are all resolved — your
+part of that review is done, whatever is left between other people. One you
+asked for by URL reads `-` instead while every open thread on it is between
+other people, and settled once nothing on it is open.
+
+Resolved threads come after the open ones, dimmed, with `○ settled` for a
+state. `space` and `o` work on them as on any other.
 
 The `Updated` column is how long ago, not a clock time — `45m ago`, `3h ago`,
 `9d ago` — because what a board is read for is who has been waiting and for
@@ -434,24 +437,32 @@ The `👍` column is read, never given: a merge request shows its own thumbs up,
 a thread the ones its comments carry. GitLab serves award emoji per comment
 and nowhere else, so a thread's count costs one request per comment. The board
 pays that only for a merge request you open, and the counts appear a moment
-after it does — a thread nobody opened is not on screen to show one.
+after it does — a thread nobody opened is not on screen to show one. Resolved
+threads are not counted.
 
-- `space` opens a merge request: its unresolved threads, each a row of its own,
-  closed. `space` on one of those opens the comment itself and what Claude
-  wrote about it
-- `Enter` hands a merge request's open threads to a team: one Claude session
-  for the merge request, in a tab called `mr-!<number>`, and inside it a
-  teammate to each thread (Claude Code's
+- `space` opens a merge request: its threads, each a row of its own, closed.
+  `space` on one of those opens the comment itself and what Claude wrote
+  about it
+- `Enter` on a merge request brings up its Claude session, in a tab called
+  `mr-!<number>`, and starts it when there is none. A session started with
+  no thread to hand over is given the merge request's title, branch and URL,
+  and reads the diff; on someone else's that is always so.
+  It lands on the lead's own screen (`main`) whichever teammate you looked at
+  last
+- On one of your own, `Enter` also hands the open threads to a team in that
+  session, a teammate to each (Claude Code's
   [agent teams](https://code.claude.com/docs/en/agent-teams)). The threads
   are looked into at the same time, each can be talked over on its own, and
-  the teammates tell each other what they find. From the merge request's
-  line it hands over every open thread that nobody is on yet and that has no
-  decided policy, the threads waiting on you first; from a thread's row,
-  that thread alone. Threads that turn up later join the team that is there.
-  Pressed where there is nothing left to hand over, it only takes you to the
-  tab, and to the lead's own screen there (`main`) whichever teammate you
-  looked at last. At most four are looked into at once; the rest are handed over by the
-  next press. The lead is asked to start the teammates on Opus
+  the teammates tell each other what they find. It hands over every open
+  thread that nobody is on yet and that has no decided policy, the threads
+  waiting on you first. At most four are looked into at once; the rest are
+  handed over by the next press. With nothing to hand over and no
+  `mr-!<number>` session, the session of the issue its branch names is
+  brought up if it is running
+- `Enter` on an open thread hands over that thread alone, on anyone's merge
+  request: a teammate for it joins the merge request's session, which is
+  started if it is not there. The lead is asked to start the teammates on
+  Opus. A resolved thread is not handed over
 - `Enter` on a thread the team already has takes you to the tab and opens
   that thread's teammate there, so what you type goes to it. The board does
   this by pressing the keys you would: in the tab, `↓` walks the list of
@@ -478,7 +489,7 @@ after it does — a thread nobody opened is not on screen to show one.
   `<state dir>/reviews/<project>-<number>-<thread>.md`, which the board picks
   up on its own — nothing is posted to GitLab, because the replies are yours
   to send
-- Each thread's row says where it stands: `◆ working` once the team has it
+- Each open thread's row says where it stands: `◆ working` once the team has it
   and nothing is written yet, `● discuss` when its reading is written and it
   is waiting on you, and `✔ decided` once the file carries the decision.
   This is read from the file, because herdr sees the team's tab and not the
@@ -491,10 +502,9 @@ after it does — a thread nobody opened is not on screen to show one.
   issue's session is used, and started if it is not running — never the
   team, which only reads. When it names none, the merge request's
   `mr-!<number>` session does the fixing itself
-- A settled merge request has nothing to look into, so `Enter` there only
-  brings its session up
 - `x` closes the `mr-!<number>` sessions, and the teams in them, whose merge
-  request has nothing open left. A thread that is no longer open is
+  request is settled. One that is working stays, and so does one that was
+  handed a thread still open. A thread that is no longer open is
   forgotten, so it is handed over afresh if it comes back; one the board
   could not read is not counted as closed
 - `o` opens a browser on what the cursor is on — the thread itself from a
@@ -505,10 +515,6 @@ after it does — a thread nobody opened is not on screen to show one.
   first project of `projects`. The merge request lands under a heading of its
   own, since it is neither yours nor one you have answered, and stays there
   through `r` for as long as the board is up. `Escape` puts the box away
-- `Enter` on one of those starts a session even when nothing is open on it:
-  you went and found it to have it read, so the session is sent the diff to
-  read rather than threads to answer. Elsewhere a settled row still has
-  nothing to send, and only brings its session up
 
 The board itself calls no model: it collects, shows, and hands over. Claude
 reads and writes; you decide and post.
