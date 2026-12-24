@@ -370,17 +370,13 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "The session is writing it… (asked at {at})",
         "ja": "セッションが作成しています…（{at} に依頼）",
     },
-    "no_open_threads": {
-        "en": "!{iid} has no unresolved comments.",
-        "ja": "!{iid} に未解決のコメントはありません。",
+    "thread_resolved": {
+        "en": "This thread is resolved.",
+        "ja": "このスレッドは解決済みです。",
     },
     "session_busy": {
         "en": "That session is working ({key}); nothing was sent.",
         "ja": "セッションが作業中のため送りませんでした（{key}）。",
-    },
-    "no_session": {
-        "en": "!{iid} has no session to go to.",
-        "ja": "!{iid} には行き先のセッションがありません。",
     },
     "asked": {"en": "Sent !{iid} to its session.", "ja": "!{iid} をセッションに送りました。"},
     "send_failed": {"en": "Could not send: {detail}", "ja": "送信できませんでした: {detail}"},
@@ -408,10 +404,6 @@ MESSAGES: dict[str, dict[str, str]] = {
                "work at once. Press enter again when some have finished."),
         "ja": ("!{iid} のスレッド {left} 件は渡していません。同時に調査するのは "
                "{cap} 件までです。調査が終わってから、もう一度 enter を押してください。"),
-    },
-    "threads_all_covered": {
-        "en": "Every open thread of !{iid} already has a reading or a decided policy.",
-        "ja": "!{iid} の未解決スレッドは、すべて調査済みか方針が決まっています。",
     },
     "teammate_called": {
         "en": "{name} is out of the team's list, so the lead was asked to call it. "
