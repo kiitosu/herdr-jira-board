@@ -17,6 +17,7 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setattr(board, "CLAUDE_SESSIONS_PATH", state / "claude_sessions.json")
     monkeypatch.setattr(board, "COMPANION_PATH", state / "companion.json")
     monkeypatch.setattr(board, "COMPANION_ROLE_PATH", state / "companion_role.md")
+    monkeypatch.setattr(board, "COLLAPSED_PATH", state / "collapsed_columns.json")
 
 
 @pytest.fixture(autouse=True)
