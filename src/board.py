@@ -11,6 +11,9 @@
   sight: the column title counts them and `h` reveals them dimmed, in place
 - Move cards between columns via drag & drop or arrow keys (runs Jira transitions);
   config-declared label changes (`status_labels`) apply when a transition lands
+- A click on a column's title opens a menu that folds it down to a strip (its
+  title and card count); a click on the strip opens it out again, and the fold
+  is remembered
 - Enter launches a Claude session for the focused card in a new herdr tab
 - Polls `herdr agent list` to show session status badges on cards, and
   mirrors agent statuses onto the tab labels of the board's workspace
@@ -50,9 +53,10 @@ from datetime import date
 from pathlib import Path
 
 import httpx
+from rich.cells import cell_len
 from rich.text import Text
 from textual import events, work
-from textual.app import App, ComposeResult
+from textual.app import App, ComposeResult, RenderResult
 from textual.binding import Binding
 from textual.keys import _character_to_key
 from textual.containers import Horizontal, Vertical, VerticalScroll
@@ -79,6 +83,7 @@ SESSIONS_PATH = STATE_DIR / "sessions.json"
 CLAUDE_SESSIONS_PATH = STATE_DIR / "claude_sessions.json"
 COMPANION_PATH = STATE_DIR / "companion.json"
 COMPANION_ROLE_PATH = STATE_DIR / "companion_role.md"
+COLLAPSED_PATH = STATE_DIR / "collapsed_columns.json"
 
 
 # ---------------------------------------------------------------- i18n
@@ -190,6 +195,7 @@ MESSAGES: dict[str, dict[str, str]] = {
     "hidden_count": {"en": "({n} hidden)", "ja": "(非表示 {n})"},
     "hidden_shown": {"en": "Showing the hidden cards", "ja": "非表示カードを表示します"},
     "hidden_hidden": {"en": "Hidden cards tucked away again", "ja": "非表示カードを隠しました"},
+    "hide_column": {"en": "Hide this column", "ja": "この列を非表示"},
     "no_exclude_labels": {
         "en": "No labels are hidden; add `exclude_labels` to config.toml.",
         "ja": "非表示ラベルが未設定です。config.toml に `exclude_labels` を追加してください。",
@@ -749,6 +755,18 @@ def load_companion() -> str:
 def save_companion(session_id: str) -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     COMPANION_PATH.write_text(json.dumps({"session_id": session_id}, indent=1))
+
+
+def load_collapsed() -> set[str]:
+    """Categories of the columns folded away, kept so the next board starts the same."""
+    return set(load_map(COLLAPSED_PATH))
+
+
+def save_collapsed(category: str, collapsed: bool) -> None:
+    if collapsed:
+        update_map(COLLAPSED_PATH, {category: "1"})
+    else:
+        update_map(COLLAPSED_PATH, drop_keys=(category,))
 
 
 # ---------------------------------------------------------------- jira client
@@ -2062,16 +2080,58 @@ class Card(Static, can_focus=True):
 
 
 class Column(VerticalScroll):
-    def __init__(self, category: str, title: str):
+    """One status category. Folded, it is a strip: its cards stay mounted but
+    out of sight, so unfolding it costs no trip to Jira and no staged move."""
+
+    def __init__(self, category: str, title: str, collapsed: bool = False):
         super().__init__(classes="column")
         self.category = category
         self.title = title
-        self.border_title = title
+        self.heading = title
+        self.card_count = 0
+        self.set_collapsed(collapsed)
+
+    @property
+    def collapsed(self) -> bool:
+        return self.has_class("collapsed")
+
+    def set_collapsed(self, collapsed: bool) -> None:
+        self.set_class(collapsed, "collapsed")
+        self.border_title = "" if collapsed else self.heading
+        self.refresh()
+
+    def show_card_count(self, count: int) -> None:
+        self.card_count = count
+        self.refresh()
+
+    def render(self) -> RenderResult:
+        """Folded, the title down the strip and the card count under it.
+
+        The border title has no room on a column this narrow, so the name is
+        written one letter to a line instead.
+        """
+        if not self.collapsed:
+            return super().render()
+        return Text("\n".join(self.title) + f"\n\n{self.card_count}", justify="center")
 
     def show_hidden_count(self, count: int) -> None:
         """Keep the hidden cards noticeable: their number stays in the title."""
-        self.border_title = (f"{self.title} [dim]{t('hidden_count', n=count)}[/]"
-                             if count else self.title)
+        self.heading = (f"{self.title} [dim]{t('hidden_count', n=count)}[/]"
+                        if count else self.title)
+        self.set_collapsed(self.collapsed)
+
+    def on_click(self, event: events.Click) -> None:
+        # The left button: herdr keeps a plain right click for its own pane
+        # menu, so one never reaches the board.
+        if event.button != 1:
+            return
+        if self.collapsed:
+            event.stop()
+            self.app.set_column_collapsed(self.category, False)
+        elif event.screen_y == self.region.y:
+            event.stop()
+            # Under the title, so a double click does not pick the first row.
+            self.app.open_column_menu(self, (event.screen_x, event.screen_y + 1))
 
 
 class FooterArrow(Static):
@@ -2221,6 +2281,40 @@ class CloseTabsConfirm(ModalScreen["bool | None"]):
             yield Static(f"[yellow]{t('pending_hint')}[/]")
 
 
+class ColumnMenu(ModalScreen["str | None"]):
+    """The menu a click on a column's title opens, just under it."""
+
+    # The app-level AUTO_FOCUS targets cards, which modal screens do not have.
+    AUTO_FOCUS = "OptionList"
+    BINDINGS = [Binding("escape", "dismiss(None)", t("cancel"))]
+
+    def __init__(self, at: tuple[int, int]):
+        super().__init__()
+        self.at = at
+
+    def compose(self) -> ComposeResult:
+        yield OptionList(Option(t("hide_column"), id="hide"), id="column-menu")
+
+    def on_mount(self) -> None:
+        # Kept on screen: a click near the right or bottom edge would
+        # otherwise open a menu that is cut off.
+        menu = self.query_one(OptionList)
+        x, y = self.at
+        width = cell_len(t("hide_column")) + 4
+        menu.styles.width = width
+        screen = self.app.size
+        menu.styles.offset = (max(0, min(x, screen.width - width)),
+                              max(0, min(y, screen.height - 3)))
+
+    def on_option_list_option_selected(self, ev: OptionList.OptionSelected) -> None:
+        self.dismiss(ev.option.id)
+
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        # A press anywhere off the menu closes it, as menus do.
+        if self.get_widget_at(*event.screen_offset)[0] is self:
+            self.dismiss(None)
+
+
 # ---------------------------------------------------------------- app
 
 # A vowel typed in romaji input becomes its kana on the keystroke itself, so
@@ -2277,6 +2371,13 @@ class BoardApp(WideKeys, App):
     Card.hidden-card { opacity: 0.5; }
     Card.ghost-card { opacity: 0.5; border: round $surface; }
     .status-divider { margin-bottom: 1; text-align: center; }
+    /* A folded column: the strip is all that shows, the cards wait unseen. */
+    .column.collapsed { width: 5; padding: 0; overflow-y: hidden; color: $text-muted;
+                        content-align: center top; }
+    .column.collapsed:hover { border: round $accent; }
+    .column.collapsed > Card, .column.collapsed > .status-divider { display: none; }
+    ColumnMenu { align: left top; background: transparent; }
+    #column-menu { height: auto; border: round $accent; background: $surface; }
     Preview { display: none; height: auto; max-height: 12; border: round $primary;
               margin: 0 1; padding: 0 1; }
     #picker { width: 60; height: auto; max-height: 20; border: thick $accent; background: $surface; padding: 1; }
@@ -2341,9 +2442,10 @@ class BoardApp(WideKeys, App):
 
     def compose(self) -> ComposeResult:
         yield Header()
+        collapsed = load_collapsed()
         with Horizontal(id="columns"):
             for cat, title in CATEGORY_COLUMNS:
-                yield Column(cat, title)
+                yield Column(cat, title, cat in collapsed)
         with Preview(id="preview"):
             yield Static(id="preview-text")
         # Compact: the footer is one line and does not wrap, so on a narrow
@@ -2447,6 +2549,7 @@ class BoardApp(WideKeys, App):
             col.show_hidden_count(len(hidden))
             if not self.show_hidden:
                 column_issues = [i for i in column_issues if i.key not in hidden]
+            col.show_card_count(len(column_issues))
             groups = group_by_status(column_issues, self.cfg.status_order)
             for status, group in groups:
                 # Every group gets its divider, single-status columns included:
@@ -2486,7 +2589,7 @@ class BoardApp(WideKeys, App):
         focus left pointing at that one is no focus at all: the ring is on
         nothing the user can see.
         """
-        cards = list(self.query(Card))
+        cards = self.visible_cards()
         if only_if_unset and self.focused in cards:
             return
         wanted = next((c for c in cards if c.issue.key == key), None)
@@ -2507,11 +2610,57 @@ class BoardApp(WideKeys, App):
         scroll to a card of no height does nothing. Textual's own call waits
         for the layout.
         """
-        cards = list(self.query(Card))
+        cards = self.visible_cards()
         card = next((c for c in cards if c.issue.key == key), None) \
             or next(iter(cards), None)
         if card is not None:
             card.scroll_visible(top=True, animate=False)
+
+    def visible_cards(self) -> list[Card]:
+        """The cards on show: a folded column's are mounted, but out of sight."""
+        return [c for c in self.query(Card)
+                if not (isinstance(c.parent, Column) and c.parent.collapsed)]
+
+    # ---- folding columns
+
+    def open_column_menu(self, column: Column, at: tuple[int, int]) -> None:
+        def chosen(choice: str | None) -> None:
+            if choice == "hide":
+                self.set_column_collapsed(column.category, True)
+
+        self.push_screen(ColumnMenu(at), chosen)
+
+    def set_column_collapsed(self, category: str, collapsed: bool) -> None:
+        """Fold a column down to its strip, or open it out again.
+
+        Remembered on disk: a column folded because it is rarely read should
+        not have to be folded again on every start.
+        """
+        column = next(c for c in self.query(Column) if c.category == category)
+        if column.collapsed == collapsed:
+            return
+        if collapsed:
+            # A move staged into this column would be confirmed unseen.
+            for card in self.pending_cards():
+                if card.pending_target == category:
+                    self.cancel_move(card)
+        column.set_collapsed(collapsed)
+        save_collapsed(category, collapsed)
+        if collapsed:
+            # After the refresh: the menu that asked for this is still closing,
+            # and the board gets its focus back only once it has.
+            self.call_after_refresh(self.leave_folded_column)
+
+    def leave_folded_column(self) -> None:
+        """Take the focus out of a column that has just been folded.
+
+        It is on one of the column's cards, now out of sight, or on the
+        column itself: the click that opened the menu put it there.
+        """
+        focused = self.focused
+        column = focused.parent if isinstance(focused, Card) else focused
+        if isinstance(column, Column) and column.collapsed:
+            self.focus_card()
 
     def action_toggle_hidden(self) -> None:
         """Reveal the label-hidden cards (dimmed, in place), and tuck them away.
@@ -2694,6 +2843,7 @@ class BoardApp(WideKeys, App):
         # The card goes above the column's first divider: its status has not
         # changed yet, so it belongs under none of them, and the top is where
         # the user can still see what they just moved.
+        self.set_column_collapsed(target_category, False)
         self.mount_card_in(card, target_category, at_top=True)
         card.pending_target = target_category
         card.add_class("pending")
@@ -2730,7 +2880,10 @@ class BoardApp(WideKeys, App):
             await card.remove()
             # `before` needs a child to sit in front of; an empty column has none.
             await column.mount(card, before=0 if at_top and column.children else None)
-            if had_focus:
+            if had_focus and column.collapsed:
+                # A cancelled move took the card back into a folded column.
+                self.focus_card()
+            elif had_focus:
                 card.focus()
 
         self.run_worker(_move(), exclusive=False)

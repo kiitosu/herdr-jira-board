@@ -203,6 +203,11 @@ anywhere over it.
 Cards can also be dragged between columns with the mouse; drops are staged the
 same way and confirmed with `Enter`.
 
+Click a column's title and pick **Hide this column** to fold it down to a strip
+showing its title and card count; the other columns take the room. Click the
+strip to open it again. The board remembers which columns are folded, and a
+card moved into a folded column opens it.
+
 Staging is per card and cumulative: stage as many cards as you like — each one
 to its own column — and `Enter` runs them all, one after another. A card whose
 move needs a transition picker asks for it when its turn comes; a card whose
